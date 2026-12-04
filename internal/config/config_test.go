@@ -26,6 +26,24 @@ func TestLoadDefaults(t *testing.T) {
 	}
 }
 
+func TestLoadRejectsInvalidValues(t *testing.T) {
+	cases := map[string]string{
+		"PROVIDER_TIMEOUT":   "thirty",
+		"MOCK_LATENCY":       "5",
+		"MOCK_ERROR_RATE":    "1.5",
+		"DEFAULT_MAX_TOKENS": "lots",
+	}
+	for key, value := range cases {
+		t.Run(key, func(t *testing.T) {
+			t.Setenv("DATABASE_URL", "postgres://example")
+			t.Setenv(key, value)
+			if _, err := Load(); err == nil {
+				t.Errorf("expected error for %s=%s", key, value)
+			}
+		})
+	}
+}
+
 func TestLoadOverrides(t *testing.T) {
 	t.Setenv("DATABASE_URL", "postgres://example")
 	t.Setenv("GATEWAY_ADDR", ":9999")

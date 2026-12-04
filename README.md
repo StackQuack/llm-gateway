@@ -4,7 +4,7 @@ A self-hosted, OpenAI-compatible gateway that sits between applications and LLM 
 
 The goal is a measured answer to one question: **how much does smart routing and caching save compared with sending everything to a top-tier model, and what does it cost in quality?**
 
-**Status**: Milestone 0 (walking skeleton). See the [milestone plan](docs/design.md#15-milestone-plan).
+**Status**: Milestone 1 done: OpenAI-compatible endpoint with OpenAI, Anthropic, Ollama and mock adapters. See the [milestone plan](docs/design.md#15-milestone-plan).
 
 ## Docs
 
@@ -22,6 +22,15 @@ make health   # {"status":"ok","checks":{"postgres":"ok","redis":"ok"}}
 make test
 make down
 ```
+
+Send a request to the mock provider (no API key or spend needed):
+
+```bash
+curl -s localhost:8080/v1/chat/completions -H "Content-Type: application/json" \
+  -d '{"model":"mock","messages":[{"role":"user","content":"Hello"}]}'
+```
+
+Any OpenAI client works by pointing its base URL at `http://localhost:8080/v1`. To use hosted providers, set `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` in `.env` and use `gpt-…`, `claude-…`, or `provider/model` names.
 
 | Service | URL |
 |---------|-----|
