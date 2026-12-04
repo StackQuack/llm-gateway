@@ -1,8 +1,13 @@
 # LLM Gateway
 
-A self-hosted, OpenAI-compatible gateway that sits between applications and LLM providers. It routes each request to the cheapest model likely to handle it, caches responses (exact and semantic), enforces per-team rate limits and budgets, and fails over between providers.
+A self-hosted, OpenAI-compatible LLM gateway in Go, built for multi-step agent workloads.
 
-The goal is a measured answer to one question: **how much does smart routing and caching save compared with sending everything to a top-tier model, and what does it cost in quality?**
+Gateways like LiteLLM already provide provider translation, team budgets, routing and fallbacks; this project rebuilds that core to understand it, and focuses on two things they don't guarantee:
+
+- **Budgets that can't be overspent.** Every call reserves its worst-case cost atomically before it's sent, so parallel agents in one run can't collectively blow through a cap.
+- **Routing that prices in provider prompt caches.** Re-reading shared context is cheap on a model that has it cached and expensive on one that doesn't, so the gateway compares the *effective* cost of each candidate model and logs why it chose.
+
+It then measures **cost per successful task** on multi-step agent workflows across gateway policies. Positioning and prior art: [docs/requirements.md](docs/requirements.md#positioning).
 
 **Status**: Milestone 1 done: OpenAI-compatible endpoint with OpenAI, Anthropic, Ollama and mock adapters. See the [milestone plan](docs/design.md#15-milestone-plan).
 

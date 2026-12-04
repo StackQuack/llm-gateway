@@ -1,6 +1,8 @@
 # LLM Gateway
 
-Self-hosted, OpenAI-compatible gateway that routes LLM requests to the cheapest adequate model, caches responses, enforces rate limits and budgets, and fails over between providers. Portfolio project: every design choice should be simple enough to explain in an interview.
+Self-hosted, OpenAI-compatible LLM gateway for multi-step agent workloads. Its distinguishing parts are budgets that can't be overspent by parallel agents (reserve-then-settle in Postgres), routing that prices in provider prompt caches, and a cost-per-successful-task benchmark. Portfolio project: every design choice should be simple enough to explain in an interview.
+
+LiteLLM and others already ship most gateway features. Never describe a feature as new or unique without checking the Prior Art table in `docs/requirements.md`.
 
 ## Source of truth
 
@@ -31,5 +33,5 @@ Go (standard `net/http` ServeMux, `log/slog`), Postgres 16 + pgvector via `pgx`,
 - Never put provider API keys in code, tests, logs, or commits. Keys come from `.env` (gitignored).
 - Tests never call real provider APIs. Use the mock provider; real APIs are for final benchmark runs only (total budget $25).
 - Don't log full prompts, responses, or credentials. Log request metadata only.
-- Money is integer micro-dollars (1 USD = 1,000,000), never floats.
+- Money is integer micro-dollars (1 USD = 1,000,000), never floats. Budget counters live only in Postgres; a paid call is sent only after its worst-case cost is reserved (design §6).
 - Prefer the standard library; add a dependency only when it clearly earns its place.

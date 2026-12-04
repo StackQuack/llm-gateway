@@ -1,110 +1,86 @@
 # Design: LLM Gateway
 
+What this project is for, and how it differs from LiteLLM, is in [requirements.md](requirements.md#positioning). In short: an OpenAI-compatible gateway whose distinguishing parts are **budgets that can't be overspent by parallel agents**, **routing that prices in provider prompt caches**, and a **cost-per-successful-task benchmark** across gateway policies.
+
 ## 1. Architecture Overview
 
 ### Components
 
 | Component | Tech | Role |
 |-----------|------|------|
-| **Gateway Service** | Go | HTTP server, middleware pipeline, business logic |
-| **Postgres** | PostgreSQL 16 + pgvector | Teams, API keys, policies, request logs, cost records, semantic cache embeddings |
-| **Redis** | Redis 7 | Exact response cache, rate-limit counters, budget counters |
-| **Ollama** | Ollama | Local LLM (dev/testing) + local embedding model (semantic cache) |
-| **Prometheus** | Prometheus | Metrics scraping and storage |
-| **Grafana** | Grafana | Dashboards and alerts |
-| **Mock Provider** | Built into Go service | Simulates latency, errors, outages for testing |
+| **Gateway Service** | Go | HTTP API, routing, budgets, provider adapters |
+| **Postgres** | PostgreSQL 16 + pgvector | Teams, keys, policies, model registry, runs, **budget counters (source of truth)**, request log, semantic cache |
+| **Redis** | Redis 7 | Rate-limit buckets, exact response cache |
+| **Ollama** | Ollama | Local LLM for development, embeddings for the semantic cache |
+| **Prometheus / Grafana** | | Metrics and dashboards |
+| **Mock Provider** | Built into the gateway | Configurable latency and failure rate; priced like real models so budget logic can be tested for free |
 
 ### Go Stack Choices
 
 | Concern | Choice | Why |
 |---------|--------|-----|
-| HTTP routing | Standard library `net/http` (`ServeMux`) | Since Go 1.22 it matches methods and path parameters (`POST /admin/teams/{slug}/keys`), so a framework adds a dependency without adding much. |
-| Logging | Standard library `log/slog` | Structured JSON logging built into Go; one fewer dependency to explain. |
-| Postgres driver | `pgx` | The most widely used native Go Postgres driver; supports connection pooling (`pgxpool`) and pgvector types. |
-| Migrations | `goose` | Plain SQL migration files, numbered in order; easy to read and review. |
-| Redis client | `go-redis` | Standard choice; supports Lua scripts (needed for the token bucket). |
+| HTTP routing | Standard library `net/http` (`ServeMux`) | Since Go 1.22 it matches methods and path parameters, so a framework adds a dependency without adding much. |
+| Logging | Standard library `log/slog` | Structured JSON logging built into Go. |
+| Postgres driver | `pgx` | Native driver with pooling (`pgxpool`) and pgvector support. |
+| Migrations | `goose` | Plain SQL files, numbered in order. |
+| Redis client | `go-redis` | Supports Lua scripts (needed for the token bucket). |
 
 ### Request Flow
 
 ```mermaid
 flowchart TD
-    Client["Client (any OpenAI-compatible tool)"]
+    Client["Client or agent (OpenAI-compatible)"]
 
     subgraph gw ["Gateway Service (Go)"]
-        A[Authenticate API Key]
-        B[Check Rate Limit]
-        C[Check Budget]
-        D[Exact Cache Lookup]
-        E[Compute Embedding]
-        F[Classify Task Type]
-        G[Apply Routing Policy]
-        H[Semantic Cache Lookup]
-        I[Check Decomposition Rules]
-        J[Call Provider Adapter]
-        K[Compute Cost & Log]
-        L[Write to Cache]
-    end
-
-    subgraph providers ["LLM Providers"]
-        OpenAI[OpenAI API]
-        Anthropic[Anthropic API]
-        Ollama_P[Ollama Local]
-        Mock[Mock Provider]
+        A[Authenticate API key]
+        B[Rate limit]
+        C[Exact cache lookup]
+        D[Semantic cache lookup<br/>single-turn only]
+        E[Route: classify, policy,<br/>context fit, effective cost]
+        F[Reserve budget<br/>run + team + global]
+        G[Call provider<br/>retries, circuit breaker, fallback]
+        H[Settle actual cost,<br/>update run cache state]
+        I[Write response caches]
     end
 
     Redis[(Redis)]
     Postgres[(Postgres + pgvector)]
-    Ollama_E[Ollama Embeddings]
+    Ollama_E[Ollama embeddings]
+    Providers[OpenAI / Anthropic / Ollama / Mock]
 
     Client -->|"POST /v1/chat/completions"| A
-    A -->|team_id| B
-    B -->|allowed| C
-    C -->|within budget| D
-    D -->|miss| E
-    E -->|embedding| F
-    F -->|task_type| G
-    G -->|model_tier| H
-    H -->|miss| I
-    I --> J
-    J --> OpenAI & Anthropic & Ollama_P & Mock
-    J -->|response| K
-    K --> L
-    L -->|response| Client
+    A --> B --> C
+    C -->|miss| D
+    D -->|miss| E --> F --> G --> Providers
+    G -->|response| H --> I -->|response| Client
 
-    D -->|"hit → return cached"| Client
-    H -->|"hit → return cached"| Client
-    B -->|"rejected → 429"| Client
-    C -->|"exceeded → 429"| Client
+    C -->|"hit"| Client
+    D -->|"hit"| Client
+    B -->|"429 rate limited"| Client
+    F -->|"429 budget exceeded"| Client
 
     A -.-> Postgres
     B -.-> Redis
     C -.-> Redis
-    D -.-> Redis
-    E -.-> Ollama_E
-    F -.->|"fallback: keyword rules"| F
+    D -.-> Ollama_E
+    D -.-> Postgres
+    F -.-> Postgres
     H -.-> Postgres
-    K -.-> Postgres
-    L -.-> Redis
+    I -.-> Redis
 ```
 
 **Walk-through of a cache-miss request:**
 
-1. Client sends `POST /v1/chat/completions` with an API key in the `Authorization` header.
-2. **Authenticate**: hash the key, look up `api_keys` in Postgres (cached in memory after first lookup). Resolve to a `team_id`.
-3. **Rate limit**: check the team's token bucket in Redis (Lua script). If exhausted → 429 with `Retry-After`.
-4. **Budget**: check the team's running daily/monthly spend in Redis. If over hard cap → 429 with `X-Budget-Exceeded`.
-5. **Exact cache**: compute a SHA-256 hash of the canonicalized request (messages + model + params). Check Redis. Hit → return immediately.
-6. **Compute embedding**: embed the last user message via Ollama (local, ~10-50 ms). This embedding is computed once and reused for both task classification (step 7) and semantic cache lookup (step 9). If Ollama is down, skip to keyword-based classification fallback.
-7. **Classify**: compare the embedding against pre-computed task-type centroid vectors (one per type: classification, extraction, summarization, reasoning). Pick the type with highest cosine similarity. If Ollama was down, fall back to keyword pattern matching. Default to "reasoning" if confidence is low.
-8. **Route**: look up the team's routing policy for this task type → get a model tier → select the cheapest enabled model in that tier from the model registry.
-9. **Semantic cache**: query pgvector for the nearest neighbor using the embedding from step 6, filtered by model tier (from step 8) and system-prompt hash. If cosine similarity ≥ threshold → return cached response.
-10. **Decompose** (optional): check decomposition rules. If a pattern matches, split into sub-steps and execute sequentially, routing each step independently.
-11. **Call provider**: send the request through the provider adapter. If it fails → retry with backoff → if circuit open → try fallback model on another provider.
-12. **Log & cost**: insert/update a row in `request_log` with tokens, computed cost, latency, cache status. Increment budget counters in Redis.
-13. **Cache write**: store the response in Redis (exact cache) and, if eligible, store the embedding + response in pgvector (semantic cache). The embedding from step 6 is reused here — no recomputation.
-14. Return the response to the client with gateway headers (`X-Gateway-Model-Used`, `X-Gateway-Cache-Hit`, etc.).
-
-**Note on the reordering vs. original design**: semantic cache moved *after* classification and routing (step 9 instead of before step 7). This is necessary because the semantic cache filters by `model_tier`, which isn't known until routing completes. The embedding is still computed once (step 6) and shared across classification, semantic cache lookup, and cache write — no duplicate work.
+1. The client sends `POST /v1/chat/completions` with its API key, optionally tagged with `X-Gateway-Run-ID` (and `X-Gateway-Agent`).
+2. **Authenticate**: hash the key, look it up (in-memory cache over Postgres), resolve the team.
+3. **Rate limit**: the team's and user's token buckets in Redis. Exhausted → 429 with `Retry-After`.
+4. **Exact cache**: look up a key built from the team, the requested model, the team's policy version, the messages and the generation parameters (§5). This happens before routing, so the key can't depend on the routed model.
+5. **Semantic cache**: only for single-turn requests (an optional system prompt plus one user message). Embed the user message with Ollama and look for a close match from the same team, requested model and system prompt.
+6. **Route**: classify the task with keyword rules → the team's policy gives allowed tiers → drop models whose context window is too small or whose circuit is open → pick the lowest *effective* cost, counting what this run already has cached on each model (§4).
+7. **Reserve budget**: one Postgres transaction reserves a worst-case cost against the run, team (daily and monthly) and global counters, and writes the pending `request_log` row. Any cap that can't fit the reservation → 429, nothing sent (§6). This step needs the chosen model's price, which is why it comes after routing; cache hits never reach it because they cost nothing.
+8. **Call the provider**: the adapter translates the request, adds prompt-cache markers where the provider needs them (§5), and retries or falls back on failure (§7).
+9. **Settle**: compute the actual cost from the provider's token counts (§8), release the reservation and record the actual spend in the same transaction; record which prefix is now warm on that model for this run.
+10. **Write caches and respond** with gateway headers (`X-Gateway-Model-Used`, `X-Gateway-Cost-USD`, `X-Gateway-Routing-Reason`, …).
 
 ---
 
@@ -116,105 +92,122 @@ flowchart TD
 POST /v1/chat/completions
 ```
 
-This is the only endpoint applications interact with. It accepts and returns the OpenAI ChatCompletion format so any client library, LangChain chain, or CLI tool works by changing the base URL.
+Accepts and returns the OpenAI chat completions format, so any OpenAI client works by changing the base URL.
 
-**Request** (OpenAI-compatible):
+**Request:**
 
 ```json
 {
-  "model": "gpt-4o",
+  "model": "auto",
   "messages": [
-    {"role": "system", "content": "You are a helpful assistant."},
-    {"role": "user", "content": "Classify this review as positive or negative: ..."}
+    {"role": "system", "content": "You are a code review agent."},
+    {"role": "user", "content": "<shared context> … Which functions lack tests?"}
   ],
   "temperature": 0,
-  "max_tokens": 50
+  "max_tokens": 400
 }
 ```
 
-The `model` field is a *hint*. The gateway may route to a different model based on policy. The actual model used is returned in the response and in the `X-Gateway-Model-Used` header.
+`model` is a hint. `"auto"` (or any model name) lets the team's policy choose; with `X-Gateway-No-Route`, the gateway uses the requested model as long as the team's policy allows that tier. The model actually used is returned in `model` and in `X-Gateway-Model-Used`.
 
-**Response** (OpenAI-compatible):
+**Response** (OpenAI format, plus cached-token detail in the same place OpenAI reports it):
 
 ```json
 {
-  "id": "gw-abc123",
+  "id": "gw-29e5b3ae741c1b1995effbfa",
   "object": "chat.completion",
-  "created": 1700000000,
-  "model": "gpt-4o-mini",
-  "choices": [
-    {
-      "index": 0,
-      "message": {"role": "assistant", "content": "Positive"},
-      "finish_reason": "stop"
-    }
-  ],
+  "created": 1794689554,
+  "model": "<model used>",
+  "choices": [{"index": 0, "message": {"role": "assistant", "content": "…"}, "finish_reason": "stop"}],
   "usage": {
-    "prompt_tokens": 45,
-    "completion_tokens": 1,
-    "total_tokens": 46
+    "prompt_tokens": 6850,
+    "completion_tokens": 212,
+    "total_tokens": 7062,
+    "prompt_tokens_details": {"cached_tokens": 6000}
   }
 }
 ```
 
-**Gateway-Specific Response Headers:**
-
-| Header | Value | Purpose |
-|--------|-------|---------|
-| `X-Gateway-Model-Used` | `gpt-4o-mini` | Actual model (may differ from requested) |
-| `X-Gateway-Task-Type` | `classification` | How the gateway classified this request |
-| `X-Gateway-Cache-Hit` | `none` / `exact` / `semantic` | Cache status |
-| `X-Gateway-Cost-USD` | `0.000015` | Computed cost for this request |
-| `X-Gateway-Request-ID` | `gw-abc123` | For tracing and debugging |
-| `X-Budget-Warning` | `80% of daily limit used` | Only when threshold crossed |
-
-**Gateway-Specific Request Headers (optional):**
+### Request Headers (optional)
 
 | Header | Effect |
 |--------|--------|
-| `X-Gateway-No-Cache` | Skip cache lookup and don't cache the response |
-| `X-Gateway-No-Route` | Don't override the requested model; use it as-is |
-| `X-Gateway-User-ID` | User identifier for per-user rate limiting |
+| `X-Gateway-Run-ID` | Groups requests into a run: shared run budget, shared prompt-cache state for routing, per-run reporting. Any client-chosen string up to 128 chars. |
+| `X-Gateway-Agent` | Free-text label (e.g. `planner`, `reviewer`) recorded per request for reporting. |
+| `X-Gateway-Run-Budget-USD` | Budget for this run, set on its first request. Capped at the team's `max_run_budget_usd`; defaults to the team's `default_run_budget_usd`. Ignored on later requests. |
+| `X-Gateway-No-Route` | Use the requested model if the team policy allows its tier. |
+| `X-Gateway-No-Cache` | Skip response-cache lookup and storage (provider prompt caching still applies). |
+| `X-Gateway-User-ID` | User identifier for per-user rate limits. |
+
+### Response Headers
+
+| Header | Example | Purpose |
+|--------|---------|---------|
+| `X-Gateway-Request-ID` | `gw-29e5…` | Tracing |
+| `X-Gateway-Model-Used` | model name | Actual model |
+| `X-Gateway-Task-Type` | `extraction` | Classifier result |
+| `X-Gateway-Routing-Reason` | `cheapest` / `cache_affinity` / `context_overflow` / `fallback` / `no_route` | Why this model |
+| `X-Gateway-Cache-Hit` | `none` / `exact` / `semantic` | Response-cache status |
+| `X-Gateway-Cost-USD` | `0.002310` | Actual cost of this request |
+| `X-Gateway-Run-Spent-USD` | `0.041200` | Run total so far (when in a run) |
+| `X-Budget-Warning` | `run:82%` | Only when a scope passes 80% |
 
 ### Error Responses
 
 ```json
-{
-  "error": {
-    "type": "rate_limit_exceeded",
-    "message": "Team 'analytics' exceeded 60 requests/minute limit",
-    "retry_after_seconds": 12
-  }
-}
+{"error": {"type": "budget_exceeded", "message": "run budget $0.50 would be exceeded (spent $0.46, reserved $0.03, this request up to $0.04)", "scope": "run"}}
 ```
 
-| HTTP Status | `error.type` | When |
-|-------------|-------------|------|
-| 400 | `invalid_request` | Malformed JSON, missing `messages` |
-| 400 | `context_length_exceeded` | Prompt + `max_tokens` doesn't fit any allowed model's context window |
-| 401 | `authentication_failed` | Invalid or revoked API key |
-| 429 | `rate_limit_exceeded` | Token bucket exhausted (includes `Retry-After` header) |
-| 429 | `budget_exceeded` | Daily or monthly spend cap hit |
-| 502 | `provider_error` | All providers (including fallbacks) failed |
-| 503 | `service_unavailable` | Gateway dependency down (Postgres) |
+| HTTP | `error.type` | When |
+|------|--------------|------|
+| 400 | `invalid_request` | Malformed body, unsupported parameter, unknown or unconfigured model, provider rejected the request |
+| 400 | `context_length_exceeded` | Prompt + `max_tokens` fits no allowed model |
+| 401 | `authentication_failed` | Missing, invalid or revoked API key |
+| 413 | `invalid_request` | Body over 4 MB |
+| 429 | `rate_limit_exceeded` | Token bucket empty (`Retry-After` set) |
+| 429 | `budget_exceeded` | A run, team or global cap can't fit this request's reservation (`scope` says which) |
+| 502 | `provider_error` | Provider failed after retries and fallback, timed out, or rejected the gateway's credentials |
+| 503 | `service_unavailable` | Postgres unavailable (no auth or budget source) |
+
+### Model Names (before the registry)
+
+Until the model registry lands (Milestone 2), the model name picks the provider directly: `provider/model` names the provider; `gpt-…` → OpenAI, `claude-…` → Anthropic, `mock…` → mock; anything else → `DEFAULT_PROVIDER` (Ollama). Hosted providers are registered only when their API key is set.
+
+### Unsupported Parameters
+
+Rejected with 400 rather than silently ignored, because ignoring them would hand the client a response shape it doesn't expect: `stream: true`, `tools` and tool-role messages, `n` other than 1, image content parts. Accepted with normalization: the `developer` role (treated as `system`), `max_completion_tokens` (takes precedence over `max_tokens`), text content parts (joined with newlines).
+
+### Provider Translation Notes
+
+| Concern | OpenAI | Anthropic | Ollama (native `/api/chat`) |
+|---------|--------|-----------|-----------------------------|
+| System prompt | `system` message | separate `system` field; multiple system messages joined | `system` message |
+| Same-role consecutive messages | allowed | merged (Anthropic expects alternating turns) | allowed |
+| Max output tokens | `max_completion_tokens` | `max_tokens`, required | `options.num_predict` |
+| Temperature | 0–2 | 0–1 (clamped) | passed through |
+| Finish reason | as returned | `max_tokens`→`length`, `tool_use`→`tool_calls`, `refusal`→`content_filter`, else `stop` | `length` or `stop` |
+| Prompt caching | automatic for long prompts | explicit `cache_control` markers, added by the gateway (§5) | not billed |
+| Usage → internal | `prompt_tokens` − `cached_tokens` = uncached input; `cached_tokens` = cache read | `input_tokens` = uncached input; `cache_read_input_tokens`; `cache_creation_input_tokens` = cache write | `prompt_eval_count`, `eval_count` |
+
+From Milestone 3 on, the gateway **always sends an explicit output-token limit** (the client's, or `DEFAULT_MAX_TOKENS`, capped at the model's maximum). Without it the worst-case cost of a call is unbounded and the budget guarantee in §6 can't hold.
 
 ### Admin Endpoints
 
-These are for configuration and not exposed to application clients.
+Protected by a separate admin key (Milestone 2).
 
 ```
-GET    /admin/teams                  — List all teams
-POST   /admin/teams                  — Create a team
-GET    /admin/teams/:slug            — Get team details + usage summary
-PUT    /admin/teams/:slug/policy     — Update routing policy
-GET    /admin/teams/:slug/policy     — Get current routing policy
-POST   /admin/teams/:slug/keys       — Generate a new API key (returns it once)
-DELETE /admin/teams/:slug/keys/:prefix — Revoke an API key
-GET    /admin/models                 — List model registry
-PUT    /admin/models/:id             — Update model config (prices, enabled)
-POST   /admin/cache/flush            — Flush all caches (or per-team with ?team=slug)
-GET    /health                       — Health check (checks Postgres + Redis)
-GET    /metrics                      — Prometheus metrics endpoint
+POST   /admin/teams                       create a team
+GET    /admin/teams/{slug}                team details and spend
+PUT    /admin/teams/{slug}/policy         update routing policy (bumps policy_version)
+POST   /admin/teams/{slug}/keys           create an API key (shown once)
+DELETE /admin/teams/{slug}/keys/{prefix}  revoke a key
+GET    /admin/runs/{run_id}               run budget, spend, requests, cache read share
+GET    /admin/models                      model registry
+PUT    /admin/models/{id}                 update prices or enable/disable
+PUT    /admin/providers/mock              change mock latency / error rate at runtime (Milestone 5)
+POST   /admin/cache/flush                 flush response caches (optionally ?team=slug)
+GET    /health                            Postgres and Redis checks
+GET    /metrics                           Prometheus
 ```
 
 ---
@@ -224,1077 +217,680 @@ GET    /metrics                      — Prometheus metrics endpoint
 ### Postgres Tables
 
 ```sql
--- Teams that consume the gateway
 CREATE TABLE teams (
-    id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    name          TEXT NOT NULL UNIQUE,
-    slug          TEXT NOT NULL UNIQUE,
-    daily_budget_usd   DECIMAL(10,4) NOT NULL DEFAULT 10.00,
-    monthly_budget_usd DECIMAL(10,4) NOT NULL DEFAULT 200.00,
-    max_requests_per_min INT NOT NULL DEFAULT 60,
-    max_tokens_per_min   INT NOT NULL DEFAULT 100000,
-    created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+    id                     UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    slug                   TEXT NOT NULL UNIQUE,
+    name                   TEXT NOT NULL,
+    daily_budget_micros    BIGINT NOT NULL DEFAULT 10000000,    -- $10
+    monthly_budget_micros  BIGINT NOT NULL DEFAULT 200000000,   -- $200
+    default_run_budget_micros BIGINT NOT NULL DEFAULT 1000000,  -- $1
+    max_run_budget_micros  BIGINT NOT NULL DEFAULT 5000000,     -- $5
+    max_requests_per_min   INT NOT NULL DEFAULT 60,
+    max_tokens_per_min     INT NOT NULL DEFAULT 200000,
+    policy_version         INT NOT NULL DEFAULT 1,              -- part of the exact-cache key
+    created_at             TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- API keys (one team can have many keys)
--- We store only the hash; the plaintext is shown once on creation.
 CREATE TABLE api_keys (
     id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     team_id     UUID NOT NULL REFERENCES teams(id),
-    key_hash    TEXT NOT NULL UNIQUE,     -- SHA-256 of the full key
-    key_prefix  TEXT NOT NULL,            -- first 8 chars, for display ("sk-ab12...")
+    key_hash    TEXT NOT NULL UNIQUE,      -- SHA-256; plaintext shown once
+    key_prefix  TEXT NOT NULL,             -- for display
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
-    revoked_at  TIMESTAMPTZ              -- NULL = active
+    revoked_at  TIMESTAMPTZ
 );
-CREATE INDEX idx_api_keys_hash ON api_keys(key_hash) WHERE revoked_at IS NULL;
 
--- Per-team routing rules: which model tier handles which task type
+-- Which tiers each task type may use, per team
 CREATE TABLE routing_policies (
-    id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    team_id     UUID NOT NULL REFERENCES teams(id),
-    task_type   TEXT NOT NULL,            -- classification | extraction | summarization | reasoning
-    model_tier  TEXT NOT NULL DEFAULT 'small', -- small | medium | large
-    max_model   TEXT,                     -- hard ceiling model name (NULL = no ceiling)
-    enabled     BOOLEAN NOT NULL DEFAULT true,
-    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
-    UNIQUE(team_id, task_type)
+    team_id    UUID NOT NULL REFERENCES teams(id),
+    task_type  TEXT NOT NULL,              -- classification | extraction | summarization | reasoning
+    min_tier   TEXT NOT NULL,              -- quality floor: small | medium | large
+    max_tier   TEXT NOT NULL,              -- cost ceiling
+    PRIMARY KEY (team_id, task_type)
 );
 
--- Available models and their pricing
 CREATE TABLE model_registry (
-    id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    provider        TEXT NOT NULL,        -- openai | anthropic | ollama | mock
-    model_name      TEXT NOT NULL,        -- gpt-4o-mini, claude-sonnet-4, etc.
-    display_name    TEXT NOT NULL,        -- human-friendly name
-    tier            TEXT NOT NULL,        -- small | medium | large
-    input_price_per_1m  DECIMAL(10,6) NOT NULL, -- USD per 1M input tokens
-    output_price_per_1m DECIMAL(10,6) NOT NULL, -- USD per 1M output tokens
-    context_window  INT NOT NULL,
-    fallback_model_id UUID REFERENCES model_registry(id),
-    enabled         BOOLEAN NOT NULL DEFAULT true,
-    UNIQUE(provider, model_name)
+    id                        UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    provider                  TEXT NOT NULL,     -- openai | anthropic | ollama | mock
+    model_name                TEXT NOT NULL,
+    tier                      TEXT NOT NULL,     -- small | medium | large
+    input_micros_per_1m       BIGINT NOT NULL,   -- uncached input
+    cache_read_micros_per_1m  BIGINT NOT NULL,
+    cache_write_micros_per_1m BIGINT NOT NULL,   -- 0 where the provider doesn't charge writes
+    output_micros_per_1m      BIGINT NOT NULL,
+    context_window            INT NOT NULL,
+    max_output_tokens         INT NOT NULL,
+    min_cacheable_tokens      INT NOT NULL DEFAULT 1024,
+    cache_ttl_seconds         INT NOT NULL DEFAULT 300,
+    fallback_model_id         UUID REFERENCES model_registry(id),
+    enabled                   BOOLEAN NOT NULL DEFAULT true,
+    UNIQUE (provider, model_name)
 );
 
--- Every request the gateway processes
+CREATE TABLE runs (
+    id            TEXT PRIMARY KEY,          -- client-supplied X-Gateway-Run-ID, namespaced by team
+    team_id       UUID NOT NULL REFERENCES teams(id),
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_seen_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- The single source of truth for money. One row per scope and period.
+-- scope_key examples: 'global:2026-11', 'team:<id>:month:2026-11', 'team:<id>:day:2026-11-14', 'run:<team>:<run_id>'
+CREATE TABLE budget_counters (
+    scope_key        TEXT PRIMARY KEY,
+    limit_micros     BIGINT NOT NULL,
+    spent_micros     BIGINT NOT NULL DEFAULT 0,
+    reserved_micros  BIGINT NOT NULL DEFAULT 0,
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- One row per request; the pending row doubles as the budget hold (write-ahead)
 CREATE TABLE request_log (
-    id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    parent_request_id UUID,               -- set on decomposition sub-steps; points at the client-facing request
-    team_id         UUID NOT NULL REFERENCES teams(id),
-    api_key_id      UUID NOT NULL REFERENCES api_keys(id),
-    task_type       TEXT,
-    requested_model TEXT,                 -- what the client asked for
-    routed_model    TEXT,                 -- what the gateway actually used
-    routing_reason  TEXT,                 -- policy | context_overflow | fallback | no_route_header
-    provider        TEXT,
-    input_tokens    INT,
-    output_tokens   INT,
-    cost_usd        DECIMAL(10,6),
-    latency_ms      INT,                  -- total round-trip including provider
-    gateway_latency_ms INT,               -- gateway overhead only
-    cache_hit       TEXT NOT NULL DEFAULT 'none', -- none | exact | semantic
-    status          TEXT NOT NULL DEFAULT 'pending', -- pending | success | error | rate_limited | budget_exceeded
-    error_message   TEXT,
-    created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
-) PARTITION BY RANGE (created_at);
-
--- Create monthly partitions (run via migration or cron)
--- CREATE TABLE request_log_2024_01 PARTITION OF request_log
---     FOR VALUES FROM ('2024-01-01') TO ('2024-02-01');
-
-CREATE INDEX idx_request_log_team_time ON request_log(team_id, created_at);
-CREATE INDEX idx_request_log_time ON request_log(created_at);
-CREATE INDEX idx_request_log_parent ON request_log(parent_request_id) WHERE parent_request_id IS NOT NULL;
-
--- Template-based decomposition rules
-CREATE TABLE decomposition_rules (
-    id        UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    name      TEXT NOT NULL UNIQUE,
-    pattern   TEXT NOT NULL,              -- regex matched against the last user message
-    steps     JSONB NOT NULL,             -- ordered array of step definitions (see §4)
-    enabled   BOOLEAN NOT NULL DEFAULT true,
-    priority  INT NOT NULL DEFAULT 0      -- higher = matched first
+    id                  UUID PRIMARY KEY,
+    team_id             UUID NOT NULL REFERENCES teams(id),
+    api_key_id          UUID NOT NULL REFERENCES api_keys(id),
+    run_id              TEXT,
+    agent               TEXT,
+    task_type           TEXT,
+    requested_model     TEXT,
+    routed_model        TEXT,
+    provider            TEXT,
+    routing_reason      TEXT,            -- cheapest | cache_affinity | context_overflow | fallback | no_route
+    routing_alternatives JSONB,          -- {"model": estimated_micros, ...} at decision time
+    budget_scopes       TEXT[],          -- scope_keys reserved against
+    reserved_micros     BIGINT NOT NULL DEFAULT 0,
+    input_tokens        INT,             -- uncached
+    cache_read_tokens   INT,
+    cache_write_tokens  INT,
+    output_tokens       INT,
+    cost_micros         BIGINT,
+    latency_ms          INT,
+    gateway_latency_ms  INT,
+    cache_hit           TEXT NOT NULL DEFAULT 'none',   -- none | exact | semantic
+    status              TEXT NOT NULL,   -- pending | success | error | unknown | rate_limited | budget_exceeded
+    error_message       TEXT,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+CREATE INDEX ON request_log (team_id, created_at);
+CREATE INDEX ON request_log (run_id) WHERE run_id IS NOT NULL;
+CREATE INDEX ON request_log (created_at) WHERE status = 'pending';
 
--- Semantic cache: embeddings stored via pgvector
 CREATE EXTENSION IF NOT EXISTS vector;
 
+-- Semantic response cache: single-turn requests only
 CREATE TABLE semantic_cache (
-    id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    embedding     vector(384),            -- nomic-embed-text output dimension
-    model_tier    TEXT NOT NULL,           -- must match for a hit
-    system_hash   TEXT NOT NULL,           -- SHA-256 of the system prompt (or '' if none)
-    prompt_text   TEXT NOT NULL,           -- the user message, for debugging
-    response      TEXT NOT NULL,           -- the cached completion
-    input_tokens  INT,
-    output_tokens INT,
-    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
-    expires_at    TIMESTAMPTZ NOT NULL,
-    hit_count     INT NOT NULL DEFAULT 0
+    id               UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    team_id          UUID NOT NULL REFERENCES teams(id),
+    requested_model  TEXT NOT NULL,
+    system_hash      TEXT NOT NULL,         -- SHA-256 of the system prompt, '' if none
+    embedding        vector(768) NOT NULL,  -- nomic-embed-text produces 768 dimensions
+    prompt_text      TEXT NOT NULL,
+    response         TEXT NOT NULL,
+    served_by_model  TEXT NOT NULL,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at       TIMESTAMPTZ NOT NULL,
+    hit_count        INT NOT NULL DEFAULT 0
 );
-
--- IVFFlat index for approximate nearest-neighbor search.
--- With <1000 entries, a flat scan is fine; switch to HNSW at ~100K entries.
-CREATE INDEX idx_semantic_cache_embedding
-    ON semantic_cache USING ivfflat (embedding vector_cosine_ops)
-    WITH (lists = 10);
+CREATE INDEX ON semantic_cache USING hnsw (embedding vector_cosine_ops);
 ```
+
+There is deliberately no `CHECK (spent + reserved <= limit)` constraint. Reservations are kept within the limit by the conditional update in §6. Settlement must always be able to record what was really spent, even in the case the guarantee is meant to rule out (a reservation that turned out too small), because that money is gone either way. A ledger that refuses to record the truth is worse than one that raises an alarm.
 
 ### Redis Keys
 
 ```
-exact_cache:{sha256_hash}          → JSON string (cached response)     TTL: 1h (configurable)
-ratelimit:{team_id}:requests       → token bucket state                TTL: none (managed by Lua)
-ratelimit:{team_id}:tokens         → token bucket state                TTL: none (managed by Lua)
-budget:{team_id}:daily:{YYYY-MM-DD} → hash {spent, reserved} in micro-dollars   TTL: 48h
-budget:{team_id}:monthly:{YYYY-MM} → hash {spent, reserved} in micro-dollars    TTL: 35d
-budget:global:{YYYY-MM}           → hash {spent, reserved} in micro-dollars     TTL: 35d
-budget_hold:{request_id}          → reserved estimate, for crash cleanup        TTL: 10m
+ratelimit:{team_id}:requests        token bucket state (Lua-managed)
+ratelimit:{team_id}:tokens          token bucket state
+ratelimit:user:{user_id}:requests   per-user bucket
+exact_cache:{sha256}                cached response JSON          TTL 1h (configurable per team)
 ```
 
-Budget counters use integer micro-dollars (1 USD = 1,000,000), not floats (drift) or cents (rounds small requests to zero). See §6 for the reserve-then-settle flow.
+Run cache state (which prefix is warm on which model, §4) lives in gateway memory in v1; see §12 for multiple instances.
 
 ### Retention
 
-- `request_log`: drop partitions older than 90 days. Aggregated stats live in Prometheus long-term.
-- `semantic_cache`: entries expire via `expires_at` (default 24h). A nightly job deletes expired rows.
-- Redis exact cache: TTL-managed, no manual cleanup.
+- `request_log`: partition by month once it grows; keep 90 days.
+- `budget_counters`: daily rows kept 90 days; run rows deleted 7 days after the run's last request.
+- `semantic_cache`: expired rows removed nightly.
 
 ---
 
 ## 4. Routing Design
 
-### Task Classifier (Hybrid: Embedding Primary, Keyword Fallback)
+Routing is deliberately simple on the *classification* side (a crowded area where this project doesn't compete) and careful on the *cost* side (where it does).
 
-The classifier uses a **two-tier hybrid** approach:
+### Model Tiers
 
-1. **Primary — embedding classifier**: compare the prompt's embedding against reference centroid vectors for each task type. Picks the type with highest cosine similarity.
-2. **Fallback — keyword rules**: if Ollama is down (no embedding available) or if the primary classifier's confidence is low (top similarity < threshold), fall back to keyword pattern matching.
+| Tier | Role | Planning price band (input / output per 1M) |
+|------|------|-----------------------------------------------|
+| small | extraction, classification, short summaries | ~$0.1–1 / ~$0.5–5 |
+| medium | most agent steps, longer summaries | ~$1–3 / ~$5–15 |
+| large | hard reasoning, final synthesis | ~$3+ / ~$15+ |
 
-This reuses the same embedding computed for semantic cache — no extra cost or latency.
+Concrete models are chosen when the registry is seeded (Milestone 2) from each provider's **current** lineup and pricing page, one per tier per provider where available, with **three genuinely different models**. Prices go into `model_registry`, never into code. Mock models (`mock-small`, `mock-medium`, `mock-large`) get the same planning prices so the routing and budget logic can be exercised for free. Ollama models are free and used for development.
 
-#### Primary: Embedding Classifier
+### Step 1: Classify (keyword rules)
 
-**Setup (one-time, stored in Postgres):**
+| Task type | Signals in the last user message |
+|-----------|----------------------------------|
+| classification | classify, categorize, label, sentiment, "which category" |
+| extraction | extract, find all, list the, parse, pull out, a JSON schema in the prompt |
+| summarization | summarize, summary, TL;DR, key points |
+| reasoning | everything else (the safe default: misrouting a hard task to a small model hurts quality more than the reverse hurts cost) |
 
-For each task type, we curate 15-20 **reference prompts** — real examples of that type. We embed each one using the same Ollama model (nomic-embed-text) and compute the **centroid** (element-wise average of all embeddings for that type). This produces 4 centroid vectors, one per task type.
+Rules live in config; the chosen type and matched rule are logged. An embedding-based classifier is a possible later addition behind the same interface; it isn't where this project differs (requirements, Non-Goals).
 
-```
-task_type_centroids table:
-  classification → vector(384)  — avg of 20 classification example embeddings
-  extraction     → vector(384)  — avg of 20 extraction example embeddings
-  summarization  → vector(384)  — avg of 20 summarization example embeddings
-  reasoning      → vector(384)  — avg of 20 reasoning example embeddings
-```
+### Step 2: Candidates
 
-**At request time:**
+1. The team's `routing_policies` row for the task type gives `min_tier` (quality floor) and `max_tier` (cost ceiling).
+2. Candidates = enabled models in those tiers whose provider circuit isn't open.
+3. **Context fit**: drop candidates where `estimated_prompt_tokens + max_tokens > context_window` (estimate: characters ÷ 4). If none fit in range, try the next tier up and record `context_overflow`; if nothing fits, return `400 context_length_exceeded`.
 
-```
-Input: "Break down the tradeoffs between monoliths and microservices"
-→ Embedding: [0.12, -0.34, 0.56, ...]
-→ Cosine similarity vs centroids:
-    classification: 0.61
-    extraction:     0.58
-    summarization:  0.72
-    reasoning:      0.89  ← highest
-→ Task type: reasoning
-```
+### Step 3: Choose by effective cost
 
-The embedding is already computed in step 6 of the request flow (shared with semantic cache), so classification is just 4 dot products — sub-millisecond.
-
-**Confidence threshold**: if the highest cosine similarity is below **0.65**, the prompt doesn't clearly fit any type. In that case, fall back to keyword rules. If keywords also don't match, default to "reasoning" (the safe expensive option).
-
-**Why 0.65?** This is calibrated during setup: run the benchmark workload through the classifier and find the threshold where ≥95% of correctly-classified prompts score above it. Adjust based on empirical results.
-
-#### Fallback: Keyword Rules
-
-When Ollama is down or embedding confidence is low, the keyword classifier takes over:
-
-| Priority | Task Type | Signal Keywords / Patterns | Notes |
-|----------|-----------|---------------------------|-------|
-| 1 | Classification | `classify`, `categorize`, `label`, `which category`, `sentiment`, `positive or negative` | Expected output is short (a label) |
-| 2 | Extraction | `extract`, `find all`, `parse`, `list the`, `pull out`, presence of JSON schema in prompt | Expected output is structured |
-| 3 | Summarization | `summarize`, `summary`, `TLDR`, `TL;DR`, `brief`, `key points`, `overview` | Input is long, output is shorter |
-| 4 | Reasoning (default) | Everything else; also: `explain`, `analyze`, `compare`, `why`, `what if`, `reason` | Safe default: won't hurt quality |
-
-#### Why Default to Reasoning?
-
-Sending a complex request to a small model produces a bad answer. Sending a simple request to a large model wastes money but produces a correct answer. In cost-vs-quality, quality failures are worse than cost overruns, so we default to the safe option.
-
-#### Why Hybrid Instead of Embedding-Only?
-
-| Concern | How the hybrid handles it |
-|---------|--------------------------|
-| **Ollama is down** | Keyword fallback keeps classification working (degraded but functional) |
-| **Short/ambiguous prompts** | Embeddings can be noisy for very short prompts; keywords catch obvious signals like "classify" or "summarize" |
-| **Debuggability** | Keyword matches are transparent; we log which tier classified and the similarity scores for the embedding tier |
-| **Cold start** | On first boot before centroids are computed, keywords work immediately |
-
-#### Curating Reference Prompts
-
-The quality of the embedding classifier depends on good reference examples. Guidelines:
-
-- **15-20 examples per type** — enough for a stable centroid, not so many that outliers dominate
-- **Diverse phrasing** — include formal, casual, short, and long variants
-- **No overlap** — don't include prompts that could belong to multiple types (those edge cases are what the "reasoning" default handles)
-- **Stored in a seed file** (`migrations/seed/classifier_examples.json`) — version controlled, reproducible
-- **Re-embed when the Ollama model changes** — centroids are model-specific
-
-Example reference prompts per type:
-
-| Type | Example Prompts |
-|------|----------------|
-| Classification | "Is this email spam or not?", "Rate the sentiment: ...", "Which department handles this ticket?" |
-| Extraction | "Pull all dates from this contract", "List every person mentioned", "Extract the JSON fields from..." |
-| Summarization | "Give me a 2-sentence summary", "What are the key takeaways?", "TLDR this meeting transcript" |
-| Reasoning | "Why does X cause Y?", "Compare approach A vs B", "What would happen if we changed the timeout?" |
-
-#### Data Model Addition
-
-```sql
--- Reference examples for the embedding classifier
-CREATE TABLE classifier_examples (
-    id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    task_type   TEXT NOT NULL,
-    prompt_text TEXT NOT NULL,
-    embedding   vector(384),    -- computed on insert via Ollama
-    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-
--- Pre-computed centroids (updated when examples change)
-CREATE TABLE classifier_centroids (
-    task_type   TEXT PRIMARY KEY,
-    centroid    vector(384) NOT NULL,
-    num_examples INT NOT NULL,
-    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-```
-
-Centroids are recomputed whenever examples are added/removed (an admin API call or migration step).
-
-#### Measuring Classifier Accuracy
-
-The benchmark workload includes ground-truth task-type labels. We measure:
-
-- **Embedding classifier accuracy**: what % of requests did the embedding classifier assign to the correct type?
-- **Fallback rate**: what % of requests fell through to keyword rules (low embedding confidence)?
-- **Keyword classifier accuracy**: of those fallback cases, what % did keywords get right?
-
-This goes in the benchmark results table as a new row: `Classifier accuracy | — | ZZ% | —`.
-
-### Policy Engine
-
-Once we have a `task_type`, the policy engine picks a model:
+For each candidate model *m*, estimate this request's cost:
 
 ```
-1. Look up routing_policies WHERE team_id = ? AND task_type = ?
-2. Get the configured model_tier (e.g., "small")
-3. Query model_registry WHERE tier = ? AND enabled = true ORDER BY input_price_per_1m ASC
-4. Pick the cheapest enabled model in that tier
-5. If the team's policy has a max_model set, verify the chosen model doesn't exceed it
-6. Context-window check: estimate prompt tokens + max_tokens; if that exceeds the
-   chosen model's context_window, move up one tier and repeat from step 3
+cost(m) = cache_read_price(m)  × W(m)                 -- prefix already cached on m for this run
+        + write_or_input_price(m) × (N − W(m))         -- the rest of the prompt
+        + output_price(m)      × O                     -- expected output tokens
 ```
 
-### Context-Window Check
+- `N` = estimated prompt tokens; `O` = expected output (rolling average for the task type, initially `max_tokens / 2`).
+- `W(m)` = tokens of this request's prefix that are warm on *m* for this run: the run's last request to *m* was within the model's cache TTL, and its prefix (all messages before the final user message) is a prefix of this request's. Otherwise 0.
+- `write_or_input_price` is the cache-write price when the gateway will mark this prefix for caching (Anthropic), otherwise the input price.
 
-The cheapest model in a tier may not fit a long prompt (e.g., a long document sent for summarization). Without a check, the provider rejects the request or truncates the input.
+Pick the cheapest. Ties go to the higher tier. Record `routing_reason`:
+- `cache_affinity` when the chosen model is not the cheapest *uncached* option but wins because of `W`.
+- `cheapest`, `context_overflow`, `fallback`, `no_route` otherwise.
+- `routing_alternatives` stores every candidate's estimate, so each decision can be explained after the fact.
 
-- **Estimate**: count prompt tokens with a fast approximation (characters ÷ 4). It's cheap and errs slightly high, which is the safe direction. An exact tokenizer per provider is a later upgrade.
-- **Required space**: `estimated_prompt_tokens + max_tokens` (or a default of 1,024 output tokens if the client didn't set `max_tokens`).
-- **If it doesn't fit**: try the next-cheapest model in the same tier, then the next tier up. If nothing fits, return `400 context_length_exceeded` without calling a provider.
-- **Record it**: log `routing_reason = 'context_overflow'` and count it in `gateway_context_overflow_reroutes_total`, so the benchmark can show how often long prompts defeat cheap routing.
+### Why cache state changes the answer
 
-### Default Routing Policy
+Worked example, using planning prices with cache reads at 0.1× input: a run has a 50K-token shared context warm on a $3/M model. The next step could go to a $1/M model.
 
-Every team starts with this policy (overridable via admin API):
+| | Stay on $3/M (warm) | Switch to $1/M (cold) |
+|--|--|--|
+| Read 50K context | 50K × $0.30/M = **$0.015** | 50K × $1/M = **$0.050** |
 
-| Task Type | Default Tier | Example Model |
-|-----------|-------------|---------------|
-| Classification | small | gpt-4o-mini |
-| Extraction | small | gpt-4o-mini |
-| Summarization | small | gpt-4o-mini |
-| Reasoning | large | gpt-4o |
+Switching to the "cheaper" model costs over 3× more for the context. Ignoring output, switching only pays off when the new model's input price is below roughly a tenth of the warm model's. With larger outputs, the output-price difference can tip it back. The formula captures both, and the logged alternatives show which effect won.
 
-### Model Tier Mapping (Initial)
+**Limits, stated plainly:** warm state is inferred from the gateway's own records, not observed from the provider (a provider can evict early), and the formula ignores the quality difference between models; the tier floor in the policy is what protects quality. The benchmark measures whether this pays off in practice (§10).
 
-| Tier | OpenAI | Anthropic | Ollama |
-|------|--------|-----------|--------|
-| small | gpt-4o-mini ($0.15 / $0.60) | claude-haiku-3.5 ($0.25 / $1.25) | llama3.2:3b (free) |
-| medium | gpt-4o ($2.50 / $10.00) | claude-sonnet-4 ($3.00 / $15.00) | llama3.1:8b (free) |
-| large | gpt-4o ($2.50 / $10.00) | claude-sonnet-4 ($3.00 / $15.00) | — |
+### How to judge routing
 
-Prices are per 1M tokens (input / output). These live in `model_registry` and are updated via the admin API.
-
-### How to Evaluate Whether Routing Hurt Quality
-
-This is answered by the benchmark (§10), but the method is:
-
-1. Run every benchmark request through the **top-tier model** (baseline).
-2. Run the same requests through the **gateway** (with routing).
-3. Compare outputs per task type using the scoring method (exact match, F1, ROUGE-L, rubric).
-4. If quality drops **> 10%** on any task type, the routing is too aggressive — raise that task type's tier.
-
-This gives a concrete number for interviews: "routing saved X% cost with Y% quality delta."
-
-### Task Decomposition
-
-**Data model** (the `steps` JSONB column in `decomposition_rules`):
-
-```json
-{
-  "name": "summarize_then_analyze",
-  "pattern": "(summarize|overview).*(then|and then|after that).*(analyze|explain|reason)",
-  "steps": [
-    {
-      "step_name": "summarize",
-      "task_type": "summarization",
-      "prompt_template": "Summarize the following:\n\n{{original_input}}"
-    },
-    {
-      "step_name": "analyze",
-      "task_type": "reasoning",
-      "prompt_template": "Given this summary:\n\n{{step.summarize.output}}\n\nNow analyze: {{original_question}}"
-    }
-  ]
-}
-```
-
-**Template variables:**
-- `{{original_input}}` — the full user message
-- `{{original_question}}` — the last sentence/question from the user message
-- `{{step.<name>.output}}` — output of a previous step (enables chaining)
-
-**Execution:**
-1. Check each rule's `pattern` against the last user message (ordered by `priority`).
-2. If a rule matches, execute its steps sequentially.
-3. Each step is an independent gateway request — it goes through classification, routing, caching.
-4. The final step's output is returned to the client.
-5. Cost is the sum of all steps. The client-facing request gets one `request_log` row; each sub-step gets its own row with `parent_request_id` pointing at it. The parent row stores the summed cost and total latency, so dashboards count one request per client call. To trace a slow decomposed request: `SELECT * FROM request_log WHERE id = $1 OR parent_request_id = $1 ORDER BY created_at`.
-6. The response's `X-Gateway-Request-ID` header is the parent ID, so a client can hand it to whoever is debugging.
-
-**Extensibility path (v2):** Replace the regex `pattern` with an LLM classifier. Replace static `steps` with dynamically generated plans. The `decomposition_rules` table and step execution engine stay the same — only the rule-matching layer changes.
+End to end, not per request: the workflow benchmark compares success rate and cost per successful task across policies (§10). Per-request logs (`routing_reason`, `routing_alternatives`) explain individual decisions.
 
 ---
 
 ## 5. Caching Design
 
-### Exact Cache
+Two different things are both called "caching", so this doc keeps them apart:
 
-**What it is**: if we've seen this exact request before, return the same response instantly.
+- **Response cache** (the gateway's): returns a stored answer without calling a provider.
+- **Prompt cache** (the provider's): the provider charges less for re-reading a prompt prefix it has seen recently. The gateway can't store it, only route to keep it warm and mark prefixes where the provider requires that.
 
-**Key**: SHA-256 hash of the canonical JSON of:
-- `messages` (the full conversation)
-- `routed_model` (the model the gateway selected, not what the client requested)
-- `temperature`
-- `max_tokens`
-- `top_p`
+### Exact response cache
 
-Canonical JSON means: sorted keys, no extra whitespace, strings normalized. This ensures the same logical request always produces the same hash.
+- **Key**: SHA-256 over canonical JSON of `team_id`, `requested_model`, the team's `policy_version`, `messages`, `temperature`, `top_p` and `max_tokens`.
+  - Built from the *requested* model because the lookup happens before routing.
+  - `policy_version` changes whenever the team's policy changes, so old routed answers stop matching.
+  - Scoped per team so one team never receives an answer cached for another.
+- **Stored in** Redis with a TTL (default 1 hour).
+- **Only cached when** `temperature` is explicitly set to 0.5 or lower and `X-Gateway-No-Cache` isn't set.
 
-**Storage**: Redis, with a configurable TTL (default 1 hour).
+### Semantic response cache (single-turn only)
 
-**When NOT to exact-cache:**
-- `temperature > 0.5` — the user wants varied responses
-- Client sends `X-Gateway-No-Cache` header
+**Why single-turn only:** in a conversation, the last message alone doesn't determine the answer. "Yes, do that" means something different in every conversation, so matching on the last message would return wrong answers, and matching whole conversations by embedding is unreliable. A single-turn request carries its whole meaning in one message.
 
-### Semantic Cache
+- **Eligible**: an optional system prompt plus exactly one user message; temperature set to 0.5 or lower; no `X-Gateway-No-Cache`.
+- **Lookup**: embed the user message (Ollama `nomic-embed-text`, 768 dimensions); nearest neighbor among rows with the same `team_id`, `requested_model` and `system_hash`; hit if cosine similarity ≥ the team's threshold (default 0.95).
+- **Threshold**: validated by the benchmark with paraphrase and near-miss pairs and a threshold sweep (§10); not trusted by default.
+- **Expiry**: 24 hours; manual flush via the admin API.
+- **If Ollama is down**: skip the semantic cache.
 
-**What it is**: if someone asked a *similar enough* question before, return the previous response instead of calling the provider again.
+### Provider prompt caching
 
-**How it works:**
-1. Extract the last user message from the request.
-2. Compute an embedding using the local Ollama model (`nomic-embed-text`, 384 dimensions).
-3. Query pgvector: `SELECT * FROM semantic_cache WHERE model_tier = $1 AND system_hash = $2 ORDER BY embedding <=> $3 LIMIT 1`
-4. If the top result's cosine similarity ≥ threshold (default 0.95) → cache hit.
+| Provider | How it's triggered | What the gateway does |
+|----------|--------------------|------------------------|
+| OpenAI | Automatic for long prompts | Nothing to mark; reads `cached_tokens` from usage |
+| Anthropic | Explicit `cache_control` breakpoints; writes cost more than normal input, reads much less | Adds breakpoints, records read and write tokens |
+| Ollama / mock | Not billed | Nothing |
 
-**Why 0.95 is a good starting threshold**: at 0.95 cosine similarity, only near-paraphrases match ("What's the capital of France?" matches "What is France's capital city?"). It won't match "What's the capital of Germany?". Lower thresholds (0.90) risk returning wrong answers.
+**Anthropic markers:**
+- **Where**: a breakpoint at the end of the system prompt and one on the last message before the newest user message, so the growing conversation prefix is reused by the next call.
+- **When**: only on requests that belong to a run, and only when the prefix is estimated above the model's `min_cacheable_tokens`.
+- **Why only runs**: a cache write costs more than plain input, so marking one-off requests would pay the premium for nothing.
 
-**How to stop the semantic cache from returning wrong answers:**
-
-| Protection | How it works |
-|-----------|--------------|
-| High similarity threshold (≥ 0.95) | Only near-identical questions match |
-| Model tier filtering | A response from a small model won't serve a request routed to large |
-| System prompt hash | Different system prompts = different semantic contexts; must match |
-| Temperature gate | Don't semantic-cache requests with temperature > 0.5 |
-| TTL expiry | Entries expire (default 24h), preventing stale answers |
-| Hit-count monitoring | Track semantic cache quality by sampling; if accuracy drops, raise threshold |
-| Opt-out | Teams can disable semantic cache or set their own threshold |
-| Manual flush | Admin API can clear the cache per team |
-
-**When NOT to semantic-cache:**
-- `temperature > 0.5`
-- System prompt contains user-specific context (heuristic: detect patterns like `user_id`, `Your name is`, personal pronouns addressing a specific person)
-- Client sends `X-Gateway-No-Cache` header
-- Decomposed sub-steps that depend on `{{step.*.output}}` (their context is unique)
-
-### Cache Invalidation
-
-- **Exact cache**: TTL-based only (Redis handles expiry). Manual flush via admin API.
-- **Semantic cache**: TTL-based (`expires_at` column). Nightly cleanup job deletes expired rows. Manual flush via admin API.
-- **On model change**: if the model registry is updated (e.g., model disabled or prices changed), exact cache entries for affected models are flushed. Semantic cache entries are left (they're tier-based, not model-specific).
+Clients using the OpenAI format have no way to send Anthropic's markers themselves, so doing this in the gateway is what makes Anthropic's prompt caching usable through an OpenAI-compatible API. (LiteLLM can also inject cache markers; this isn't claimed as new.)
 
 ---
 
 ## 6. Rate Limiting and Budgets
 
-### Algorithm: Token Bucket
+### Rate limits: token bucket in Redis
 
-**Token bucket** is a rate-limiting algorithm. Imagine a bucket that holds tokens (not LLM tokens — rate-limit tokens). The bucket refills at a constant rate. Each request removes a token. If the bucket is empty, the request is rejected.
-
-**Why token bucket over sliding window:**
-- **Allows bursts**: an engineer can send 5 quick requests, then slow down. A sliding window would reject the 2nd-per-second request even if the minute average is fine.
-- **Simple to implement**: one Redis key per bucket, one Lua script for atomic check-and-decrement.
-- **Low memory**: O(1) per bucket. Sliding window stores a timestamp per request: O(n).
-- **Trade-off**: slightly less accurate. An engineer could theoretically use 2× the rate in a brief window by timing requests at the bucket refill boundary. This is acceptable per NFR-3 (±5%).
-
-### Implementation
-
-Two buckets per team:
-1. **Requests/minute** — e.g., 60 requests/min → bucket capacity 60, refill rate 1/sec
-2. **Tokens/minute** — e.g., 100K tokens/min → bucket capacity 100K, refill rate 1667/sec
-
-Redis Lua script (atomic, runs in ~0.1ms):
+**Token bucket**: a bucket refills at a fixed rate; each request takes from it; empty means reject. Chosen over a sliding window because it allows short bursts, needs O(1) state, and is one atomic Lua script. Rate limits protect fairness, so approximate accuracy is fine.
 
 ```lua
--- KEYS[1] = bucket key
--- ARGV[1] = capacity, ARGV[2] = refill_rate, ARGV[3] = now_ms, ARGV[4] = cost
-local key = KEYS[1]
-local capacity = tonumber(ARGV[1])
-local refill_rate = tonumber(ARGV[2])
-local now = tonumber(ARGV[3])
-local cost = tonumber(ARGV[4])
-
-local data = redis.call('HMGET', key, 'tokens', 'last_refill')
-local tokens = tonumber(data[1]) or capacity
-local last_refill = tonumber(data[2]) or now
-
--- Refill tokens based on elapsed time
-local elapsed = (now - last_refill) / 1000
-local refill = math.floor(elapsed * refill_rate)
-tokens = math.min(capacity, tokens + refill)
-
-if tokens >= cost then
-    tokens = tokens - cost
-    redis.call('HMSET', key, 'tokens', tokens, 'last_refill', now)
-    return {1, tokens}  -- allowed, remaining
-else
-    local wait_ms = math.ceil((cost - tokens) / refill_rate * 1000)
-    return {0, wait_ms}  -- rejected, retry_after_ms
+-- KEYS[1] bucket; ARGV: capacity, refill_per_sec, now_ms, cost
+local cap, rate, now, cost = tonumber(ARGV[1]), tonumber(ARGV[2]), tonumber(ARGV[3]), tonumber(ARGV[4])
+local b = redis.call('HMGET', KEYS[1], 'tokens', 'ts')
+local tokens = tonumber(b[1]) or cap
+local ts = tonumber(b[2]) or now
+tokens = math.min(cap, tokens + (now - ts) / 1000 * rate)
+if tokens < cost then
+  return {0, math.ceil((cost - tokens) / rate * 1000)}   -- rejected, retry after ms
 end
+redis.call('HSET', KEYS[1], 'tokens', tokens - cost, 'ts', now)
+redis.call('PEXPIRE', KEYS[1], math.ceil(cap / rate * 1000) * 2)
+return {1, tokens - cost}
 ```
 
-### Budget Enforcement
+**If Redis is down: fail open.** Requests are allowed, a warning is logged, and a metric is incremented. A short Redis outage shouldn't stop all LLM traffic, and money is protected separately.
 
-Budget counters are separate from rate limits. They track **cumulative spend**, not rate.
+### Budgets: reserve, then settle, in Postgres
 
-All amounts are stored as integer **micro-dollars** (1 USD = 1,000,000). Whole cents would round a typical small-model request (~$0.00002) down to zero, and floats drift.
+**The race this prevents.** Most gateways check the budget, call the provider, then add the cost. Ten parallel subagents in one run can all pass the check before any cost is added, and the run overspends together. That's the documented behavior of existing session budgets (requirements, Prior Art).
 
-#### The race we have to prevent
+**The rule:** every call reserves an *upper bound* of its cost before it is sent, against every scope it belongs to, in one atomic step. Afterwards the reservation is swapped for the actual cost. A reservation is only granted if `spent + reserved + this reservation ≤ limit`, and the actual cost is never more than its reservation, so spend can't exceed the limit.
 
-A naive design checks the budget before the request and adds the cost after. If 10 requests arrive together while the team has $0.01 left, all 10 pass the check (the counter hasn't moved yet) and the team overspends. The same race applies to the $25 global cap.
+**Scopes for a request:**
+- `global:<month>`
+- `team:<id>:month:<month>`
+- `team:<id>:day:<date>`
+- `run:<team>:<run_id>`, if the request is in a run
 
-#### Fix: reserve first, settle after
+Rows are created lazily with the configured limit (`INSERT … ON CONFLICT DO NOTHING`).
 
-This is the same pattern a card terminal uses: place a hold for the most it could cost, then charge the real amount.
+**Upper-bound estimate (must never be below the real cost):**
 
-**Before calling the provider (reserve):**
-1. Estimate the worst-case cost: `estimated_prompt_tokens × input_price + max_tokens × output_price` (using the default output size if `max_tokens` isn't set).
-2. In one Redis Lua script (atomic, so concurrent requests can't interleave), for each of team-daily, team-monthly and global:
-   - if `spent + reserved + estimate > limit` → reject the whole request with 429 + `X-Budget-Exceeded: <period>`
-   - otherwise add `estimate` to that counter's `reserved` field
-3. If any counter crossed 80% → allow, but add the `X-Budget-Warning` header.
+```
+reserve = input_bound × max(input_price, cache_write_price) + max_tokens × output_price
+input_bound = UTF-8 bytes of all message text + 8 tokens per message
+```
 
-**After the provider responds (settle):**
-1. Compute the actual cost from the provider's reported tokens.
-2. In one Lua script: `reserved -= estimate`, `spent += actual`.
-3. If the provider call failed, release the reservation (`reserved -= estimate`) and add nothing.
+- **Input**: a token always covers at least one byte of text, so bytes plus per-message overhead bound the prompt tokens from above.
+- **Price**: the highest input price applies, because cached reads only make the real cost lower.
+- **Output**: `max_tokens` is always sent to the provider (§2), so output can't exceed it.
 
-**Crash safety**: each reservation is also stored as `budget_hold:{request_id}` with a 10-minute TTL. A cleanup job releases holds whose request never settled, so a crash can't lock budget forever. The pending `request_log` row (§8) is the matching durable record.
+**Reserve** (one transaction, `READ COMMITTED`):
 
-**Trade-off**: reserving the worst case means a team near its limit can be refused a request that would actually have fit. For a hard money cap, refusing slightly early is the right failure; overspending is not.
+```sql
+-- Lock this request's counter rows in a fixed order (sorted scope_key) so concurrent requests can't deadlock.
+SELECT 1 FROM budget_counters WHERE scope_key = ANY($scopes) ORDER BY scope_key FOR UPDATE;
 
-### If Redis Is Down
+UPDATE budget_counters
+   SET reserved_micros = reserved_micros + $reserve, updated_at = now()
+ WHERE scope_key = ANY($scopes)
+   AND spent_micros + reserved_micros + $reserve <= limit_micros;
+-- If fewer rows were updated than scopes: ROLLBACK and return 429 naming the scope that couldn't fit.
 
-This is a key design decision — see ADR-002.
+INSERT INTO request_log (id, ..., budget_scopes, reserved_micros, status)
+VALUES ($id, ..., $scopes, $reserve, 'pending');
+COMMIT;
+```
 
-| Component | Behavior | Rationale |
-|-----------|----------|-----------|
-| Rate limiting | **Fail open** (allow requests, log warning) | Rate limits protect quality-of-service, which is a soft concern. A brief Redis outage shouldn't block all LLM usage. |
-| Budget caps | **Fail closed** (fall back to Postgres query) | Budgets protect money. A Postgres query is slower (~5ms vs ~0.5ms) but still accurate. |
-| If Postgres is also down | Reject all requests with 503 | With no auth source and no budget enforcement, it's unsafe to forward requests to paid APIs. |
+**Settle** (one transaction): `reserved -= reserve, spent += actual` on the same rows, and update the `request_log` row with tokens, cost and status. Provider failure → `spent += 0` (release only). If `actual > reserve`, the bound was wrong: the real cost is still recorded (the money is spent either way), `gateway_reservation_underestimates_total` is incremented, and a critical alert fires.
 
-**Why this split makes sense**: rate limits are about fairness and preventing abuse — slightly exceeding them briefly is annoying but not costly. Budget limits are about money — exceeding them costs real dollars. The two concerns deserve different failure modes.
+**Why this is correct under concurrency:**
+- Each conditional `UPDATE` re-checks its condition after it gets the row lock. Postgres re-evaluates the `WHERE` clause against the latest committed row, so two concurrent reservations can't both see the same headroom.
+- Settlement only ever lowers or keeps the total (`actual ≤ reserve`), so it can't push a scope over its limit.
+- The benchmark proves it empirically (§10).
+
+**Crash safety:**
+- The pending `request_log` row *is* the hold.
+- A background job finds `pending` rows older than 10 minutes. The gateway may have crashed after the provider charged for the call, so the hold is **converted to spent** (`status = 'unknown'`) rather than released.
+- That's conservative on purpose: a hard cap prefers counting money that might not have been spent over missing money that was.
+
+**Trade-offs, stated plainly:**
+- The byte-based bound over-reserves input by roughly 4× (bytes vs tokens). A run close to its cap can be refused a call that would have fit. For a hard money cap, refusing early is the right failure; overspending isn't.
+- The global row is locked by every request. At this project's scale (well under 100 requests/s) a row lock held for a few milliseconds is fine. §12 covers what changes beyond that.
+- There's a soft warning (`X-Budget-Warning`) when `spent + reserved` passes 80% of any scope.
+
+**Comparison mode:** `BUDGET_MODE=check_then_add` switches to the common approach (check `spent < limit`, add the cost afterwards). It exists only so the benchmark can measure the difference on the same code path.
+
+### Failure behavior
+
+| Dependency down | Rate limits | Budgets | Result |
+|-----------------|-------------|---------|--------|
+| Redis | fail open | unaffected (Postgres) | requests continue |
+| Postgres | — | unavailable | 503: no auth, no budget source, so no paid calls |
+
+Money lives in exactly one store, so there is no fallback path that could reintroduce the race.
 
 ---
 
 ## 7. Failover
 
-### Retry Policy
+**Retries**:
+- Up to 2 retries (3 attempts) on 5xx, 429 (honoring `Retry-After`), timeouts and connection errors; never on other 4xx.
+- Backoff 1 s, 2 s, 4 s with ±50% jitter, so many failing clients don't retry in lockstep.
 
-**Retries** are automatic re-attempts when a request fails due to a transient error (the provider was briefly overloaded or timed out).
-
-| Setting | Value | Why |
-|---------|-------|-----|
-| Max attempts | 3 (1 initial + 2 retries) | More retries add latency; 3 is enough for transient errors |
-| Backoff | Exponential: 1s, 2s, 4s | Gives the provider time to recover |
-| Jitter | ±50% (random) | Prevents thundering herd: if 100 requests fail at once, they don't all retry at the same instant |
-| Actual delays | 0.5–1.5s, 1–3s, 2–6s | |
-| Timeout per attempt | 30s | Providers can be slow on large completions |
-
-**Retry only on:**
-- HTTP 5xx (server error)
-- HTTP 429 (rate limited — respect `Retry-After` header if present)
-- Connection timeout or reset
-- DNS resolution failure
-
-**Never retry on:**
-- HTTP 4xx (except 429) — client error, retrying won't help
-- Successful response with a refusal — the model said no, it'll say no again
-
-### Circuit Breaker
-
-A **circuit breaker** stops sending requests to a provider that keeps failing, so we don't waste time and tokens on a dead endpoint.
-
-**Three states:**
+**Circuit breaker** (per provider, in memory):
 
 ```
-    ┌──────────┐   5 failures in 60s   ┌──────────┐
-    │  CLOSED  │ ────────────────────→  │   OPEN   │
-    │ (normal) │                        │ (reject) │
-    └──────────┘                        └────┬─────┘
-         ↑                                   │ 30s elapsed
-         │ probe succeeds                    ↓
-    ┌────┴──────┐                      ┌───────────┐
-    │           │ ←─────────────────── │ HALF-OPEN │
-    │  CLOSED   │    probe fails →     │  (probe)  │
-    │           │    back to OPEN      └───────────┘
-    └───────────┘
+CLOSED --5 failures in 60s--> OPEN --30s--> HALF-OPEN --probe ok--> CLOSED
+                                               \--probe fails--> OPEN
 ```
 
-| Parameter | Value | Why |
-|-----------|-------|-----|
-| Failure threshold | 5 failures in 60s | Enough to distinguish a real outage from a transient blip |
-| Open duration | 30s | Long enough for most provider incidents to either resolve or be confirmed |
-| Half-open probe | 1 request | If it succeeds, the provider is back; if it fails, wait another 30s |
+While a provider's circuit is open, routing drops its models from the candidates (§4) instead of failing requests. State resets on restart, which is safe: a still-dead provider re-opens the circuit within seconds.
 
-**State stored in memory (not Redis).** On gateway restart, all circuits reset to Closed. This is safe: if the provider is still down, the circuit will re-open within seconds (5 failures). Storing state in Redis would add complexity and a Redis dependency for something that self-heals.
+**Fallback**:
+- `model_registry.fallback_model_id` maps each model to a same-tier model on the other provider.
+- On fallback, the primary model's reservation is released and a new one is made for the fallback model's price. If that doesn't fit the budget, the request fails with 429 rather than overspending.
+- Falling back loses the run's warm prompt cache on the primary model. That's expected and shows up as `routing_reason = fallback` with a cold cache.
+- **Attempt budget**: at most 4 provider calls per client request (2 on the primary, 2 on the fallback).
 
-### Fallback Mapping
+**Avoiding retry storms**: open circuits stop calls to dead providers, jitter spreads retries out, and the per-request attempt cap bounds the total.
 
-When a provider's circuit is open, the gateway routes to an equivalent model on another provider:
-
-| Primary Model | Fallback Model | Notes |
-|--------------|----------------|-------|
-| gpt-4o | claude-sonnet-4 | Same tier (medium/large), similar capability |
-| gpt-4o-mini | claude-haiku-3.5 | Same tier (small) |
-| claude-sonnet-4 | gpt-4o | |
-| claude-haiku-3.5 | gpt-4o-mini | |
-
-Stored in `model_registry.fallback_model_id`. The gateway tries: primary → retry → fallback → retry fallback → 502.
-
-Each request gets a **total attempt budget of 4**: primary × 2 attempts + fallback × 2 attempts. This caps the maximum latency at ~4 × 30s = 2 minutes for a completely degraded request (in practice much less because circuit breakers short-circuit).
-
-### Avoiding Retry Storms
-
-A **retry storm** is when many clients retry at the same time, overwhelming a recovering provider.
-
-| Protection | How |
-|-----------|-----|
-| Circuit breaker | Stops all requests to a dead provider, preventing retries entirely |
-| Jitter | Spreads retries randomly across time |
-| Per-request attempt budget | Max 4 total calls per client request |
-| Backoff | Exponential delays reduce retry rate over time |
+**Drills** use the mock provider's settings, not containers. In Milestone 5 the gateway runs two mock instances (`mock-a`, `mock-b`) mapped as each other's fallback, and `PUT /admin/providers/mock` changes latency and error rate while it runs.
 
 ---
 
 ## 8. Cost Accounting
 
-### Per-Request Cost Computation
+### Normalized usage
+
+Every adapter reports four token counts:
+- **uncached input**
+- **cache-read input**
+- **cache-write input**
+- **output**
+
+The mapping per provider is in §2 (Translation Notes).
 
 ```
-cost_usd = (input_tokens × input_price_per_1m / 1,000,000)
-         + (output_tokens × output_price_per_1m / 1,000,000)
+cost_micros = ( input_tokens       × input_micros_per_1m
+              + cache_read_tokens  × cache_read_micros_per_1m
+              + cache_write_tokens × cache_write_micros_per_1m
+              + output_tokens      × output_micros_per_1m ) / 1,000,000     -- rounded up
 ```
 
-`input_tokens` and `output_tokens` come from the provider's response `usage` field. Prices come from `model_registry`.
+Rounding up keeps recorded spend at or above the true cost.
 
-For cache hits: cost is $0 (no provider call made).
+### Write-ahead and crash safety
 
-For decomposed requests: total cost = sum of all sub-step costs.
+The reservation transaction inserts the `pending` request row before the provider call; settlement updates it. Pending rows older than 10 minutes are converted to `unknown` and counted at their reserved amount (§6).
 
-### Crash Safety (Write-Ahead Pattern)
+### Prices
 
-**Problem**: if the gateway crashes after sending a request to the provider but before logging the cost, we lose the record and our budget counters drift.
-
-**Solution**: write-ahead logging.
-
-1. **Before** sending to the provider: `INSERT INTO request_log (..., status = 'pending', cost_usd = 0)`.
-2. **After** receiving the response: `UPDATE request_log SET status = 'success', input_tokens = ?, output_tokens = ?, cost_usd = ?`.
-3. **On gateway startup**: scan for `status = 'pending'` rows older than 5 minutes. Mark them as `status = 'unknown'`.
-
-For `unknown` records: the provider's billing dashboard is the source of truth. A reconciliation script (run manually, monthly) can compare `request_log` totals against provider invoices and flag discrepancies.
-
-**Trade-off**: the pre-insert adds one Postgres write per request (~2ms). At our scale (0.2 req/s peak), this is negligible. At 100×, batch the inserts (see §12).
-
-### Price Table Updates
-
-Model prices change occasionally (providers announce price cuts). Update process:
-
-1. Admin runs `PUT /admin/models/:id` with new prices.
-2. New prices apply to requests from that moment forward.
-3. Historical costs in `request_log` are immutable — they reflect the price at the time.
-4. A `price_history` table could track changes for audit, but it's not needed at this scale.
+- Prices live in `model_registry` and are updated through the admin API from provider pricing pages.
+- A request uses the prices that were current when it reserved, for both the reservation and the settlement, so a price change mid-request can't break the bound.
+- Historical costs are never recomputed.
+- A monthly reconciliation compares totals against provider invoices; the invoice wins.
 
 ---
 
 ## 9. Observability
 
-### Prometheus Metrics
+### Metrics
 
 ```
-# Counters
 gateway_requests_total{team, model, task_type, cache_hit, status}
-gateway_tokens_total{team, model, direction}         # direction: input | output
-gateway_cost_usd_total{team, model}
-gateway_cache_hits_total{cache_type}                  # exact | semantic
-gateway_provider_errors_total{provider, error_type}
+gateway_request_duration_seconds{model}             histogram
+gateway_overhead_seconds                            histogram (gateway time only)
+gateway_tokens_total{model, kind}                   kind = input | cache_read | cache_write | output
+gateway_cost_micros_total{team, model}
+gateway_routing_decisions_total{reason}             cheapest | cache_affinity | context_overflow | fallback | no_route
+gateway_budget_rejections_total{scope}              run | team_day | team_month | global
+gateway_budget_reserved_micros{scope}               gauge
+gateway_reservation_underestimates_total            must stay 0: actual cost exceeded the reservation
+gateway_response_cache_hits_total{type}             exact | semantic
+gateway_provider_errors_total{provider, kind}
+gateway_circuit_state{provider}                     0 closed, 0.5 half-open, 1 open
+gateway_failovers_total{from, to}
 gateway_rate_limit_rejections_total{team}
-gateway_failovers_total{from_provider, to_provider}
-
-# Histograms
-gateway_request_duration_seconds{team, model, task_type}
-gateway_gateway_overhead_seconds{team}                # gateway processing time only
-
-# Gauges
-gateway_circuit_breaker_state{provider}               # 0=closed, 1=open, 0.5=half-open
-gateway_budget_usage_ratio{team, period}              # 0.0 to 1.0+
 ```
 
-### Structured Logging
+### Logs
 
-JSON logs via the standard library's `log/slog` (`slog.NewJSONHandler`). Every request produces one log line:
+One JSON line per request (`log/slog`) with request ID, team, run, agent, task type, routed model, routing reason, the four token counts, cost, latency and status. Never logged: prompts, responses, API keys, provider error bodies from auth failures.
 
-```json
-{
-  "level": "info",
-  "ts": "2024-01-15T10:30:00Z",
-  "request_id": "gw-abc123",
-  "team": "analytics",
-  "task_type": "classification",
-  "requested_model": "gpt-4o",
-  "routed_model": "gpt-4o-mini",
-  "provider": "openai",
-  "cache_hit": "none",
-  "input_tokens": 45,
-  "output_tokens": 1,
-  "cost_usd": 0.000015,
-  "latency_ms": 230,
-  "gateway_latency_ms": 12,
-  "status": "success"
-}
-```
+### Dashboard panels
 
-**Never logged**: API keys, provider credentials, full prompt text, full response text.
-
-**Log levels:**
-- INFO: every request
-- WARN: rate limit hit, budget warning (80%), cache errors
-- ERROR: provider failures, circuit breaker state changes, Postgres/Redis errors
-
-### Grafana Dashboard Panels
-
-| # | Panel | Type | Purpose |
-|---|-------|------|---------|
-| 1 | Cost by team over time | Stacked area chart | Which teams are spending the most? |
-| 2 | Cost by model over time | Stacked bar chart | Are we routing effectively to cheaper models? |
-| 3 | Cache hit rate | Line chart (exact vs semantic) | Is caching saving money? |
-| 4 | Routing distribution | Pie + stacked bar | What % of requests go to each task type and tier? |
-| 5 | Error rate by provider | Line chart | Is a provider degrading? |
-| 6 | Circuit breaker timeline | State timeline | When were providers down? |
-| 7 | Latency percentiles | Heatmap | p50/p95/p99 over time |
-| 8 | Rate limit rejections | Bar chart by team | Which teams are hitting limits? |
-| 9 | Budget utilization | Gauge per team | How close to budget caps? |
-| 10 | Requests per minute | Line chart | Traffic pattern overview |
+1. Cost per run (distribution) and per team over time
+2. Cost by model over time
+3. Prompt-cache read share of input tokens, by model
+4. Routing decisions by reason
+5. Budget rejections by scope; reserved vs spent
+6. Response-cache hit rate (exact, semantic)
+7. Provider error rate and circuit state timeline
+8. Latency p50/p95/p99 and gateway overhead
+9. Requests per minute
 
 ### Alerts
 
 | Alert | Condition | Severity |
 |-------|-----------|----------|
-| Provider error spike | Error rate > 10% for 5 min | Warning |
-| Circuit breaker open | Any provider open > 2 min | Warning |
-| Budget near limit | Team budget > 90% | Info |
-| Global budget near limit | Global budget > 80% | Critical |
-| High gateway latency | p95 overhead > 200ms for 5 min | Warning |
-| Postgres connection errors | Any in 1 min | Critical |
+| Reservation underestimate | `gateway_reservation_underestimates_total` > 0 | Critical (the budget guarantee's assumption broke) |
+| Global budget near cap | global spend + reserved > 80% | Critical |
+| Circuit open | any provider open > 2 min | Warning |
+| Provider errors | error rate > 10% for 5 min | Warning |
+| Gateway overhead | p95 > 100 ms for 5 min | Warning |
+| Postgres errors | any in 1 min | Critical |
 
 ---
 
-## 10. Benchmark Methodology
+## 10. Benchmarks
 
-### Workload Design
+Three benchmarks, each answering one question. A and C cost nothing; B is the only one that spends real money.
 
-200 requests split evenly across 4 task types:
+### A. Can parallel agents overspend a run budget?
 
-| Task Type | Count | Example Prompt | Expected Output Type |
-|-----------|-------|----------------|---------------------|
-| Classification | 50 | "Classify this review as positive, negative, or neutral: ..." | Single label |
-| Extraction | 50 | "Extract all person names and dates from this text: ..." | Structured list |
-| Summarization | 50 | "Summarize this paragraph in 2 sentences: ..." | Short text |
-| Reasoning | 50 | "Explain why X happens when Y changes. Consider A and B." | Multi-paragraph |
+- **Setup**: mock provider priced like `mock-large`, 300 ms latency; a run budget that fits about 10 calls' reservations.
+- **Load**: fire 50 calls in parallel with the same run ID; repeat 100 times.
+- **Compared**: `BUDGET_MODE=reserve` vs `BUDGET_MODE=check_then_add`. Optionally, LiteLLM's session budget pointed at the same mock, with LiteLLM's version and configuration pinned and reported. That comparison is only fair if both use the same prices, so its config sets custom per-token costs.
+- **Report**: maximum and mean overspend, calls accepted, calls refused.
+- **Expected**: zero overspend in reserve mode. Check-then-add is expected to overshoot by up to the number of in-flight calls times their cost, but that's the hypothesis being measured, not assumed.
 
-Each request includes:
-- A prompt (input)
-- An expected answer or scoring rubric
-- The task type label (ground truth for classifier evaluation)
+| Mode | Max overspend | Mean overspend | Calls accepted (mean) |
+|------|---------------|----------------|----------------------|
+| reserve (this gateway) | | | |
+| check_then_add (same code) | | | |
+| LiteLLM session budget (optional) | | | |
 
-The workload is stored in a JSON file (`benchmark/workload.json`) and replayed identically in both runs.
+### B. Cost per successful task across gateway policies
 
-### Two Configurations
+- **Workload**: 20 tasks, each a scripted 5-step workflow over a shared document of about 6K tokens. Examples: an incident report, a contract excerpt, a code module. Steps mix extraction, classification, summarization and reasoning; two steps run in parallel.
+- **Scoring**: each task has a **programmatically checkable final answer** (an exact value, a set of items, a JSON field). Success is judged on the final answer only, so errors that compound across steps are caught.
+- **Harness**: a Python script sends each step through the gateway with a run ID per task.
 
-| | Baseline | Gateway |
-|---|---------|---------|
-| Routing | All requests → GPT-4o | Task-based routing (small/large) |
-| Caching | Disabled | Exact + semantic enabled |
-| Rate limiting | None | Active (but set high enough not to trigger) |
-| Cost accounting | Tracked externally | Tracked by gateway |
+**Policies compared on the same tasks:**
 
-### Quality Scoring (Simple, No LLM-as-Judge)
+| Policy | Description |
+|--------|-------------|
+| P1 Top model | everything to the large tier, no routing |
+| P2 Cheapest per request | routing with the cache term turned off (`W = 0`) |
+| P3 Cache-aware | full effective-cost routing (§4) |
+| P4 Cache-aware + run budget | P3 with a run budget at 1.5× P3's median task cost |
 
-| Task Type | Scoring Method | Metric |
-|-----------|---------------|--------|
-| Classification | Exact string match against expected label | Accuracy (%) |
-| Extraction | Set comparison: expected items vs. extracted items | F1 score |
-| Summarization | ROUGE-L: longest common subsequence against reference summary | ROUGE-L (0–1) |
-| Reasoning | Key-concept presence: does the response contain expected key phrases? | Concept recall (%) |
+**Metrics:**
+- success rate
+- mean $ per task and **$ per successful task**
+- cache-read share of input tokens
+- budget refusals
+- p50/p95 task latency
+- each policy's worst task
 
-**Why no LLM-as-judge (for now)**: it costs tokens, which contradicts our goal of minimizing cost. The simple metrics above are automatable, free, and reproducible. If the simple metrics show the gateway maintains quality, that's the story. If they don't, we can add LLM-as-judge for the ambiguous cases as a v2 upgrade.
+**Method:**
+- Dry-run everything on the mock (exercises cost logic) and on Ollama (exercises the flow).
+- Then 2 paid repeats at temperature 0.
+- Compare policies **per task** (the same task under each policy) to reduce noise.
+- With 20 tasks, success-rate differences under about 15 points are within noise; the write-up says so instead of over-claiming.
 
-### Validating the Semantic Cache
+| Policy | Success rate | $ / task | $ / successful task | Cache-read share | Budget refusals |
+|--------|--------------|----------|---------------------|------------------|-----------------|
+| P1 | | | | | |
+| P2 | | | | | |
+| P3 | | | | | |
+| P4 | | | | | |
 
-The 0.95 threshold is a starting guess, not a proven value. The benchmark checks it directly:
+### C. Is the semantic-cache threshold safe?
 
-1. The workload includes **paraphrase pairs** (~20): the same question asked two ways, plus **near-miss pairs** (~20): similar wording but a different answer ("capital of France" vs. "capital of Germany").
-2. For every semantic cache hit during the gateway run, the harness also sends the request to the provider with caching off (`X-Gateway-No-Cache`) and scores the cached answer against the fresh one using that task type's scorer.
-3. **Semantic cache accuracy** = % of hits where the cached answer scores as well as the fresh answer.
-4. **Threshold sweep**: replay the stored hit/miss candidates at thresholds 0.90, 0.92, 0.95 and 0.97 (offline, no extra API calls) and report hit rate vs. accuracy at each. Choose the lowest threshold that keeps accuracy ≥ 98%.
+1. About 20 **paraphrase pairs** (same question, same answer) and 20 **near-miss pairs** (similar wording, different answer, e.g. "capital of France" vs "capital of Germany").
+2. For every semantic hit, also call the provider with `X-Gateway-No-Cache` and score the cached answer against the fresh one.
+3. **Semantic-cache accuracy** = share of hits whose cached answer is as good as the fresh one.
+4. **Sweep**: replay the stored similarity scores at 0.90 / 0.92 / 0.95 / 0.97, offline, and report hit rate vs accuracy. Choose the lowest threshold with accuracy ≥ 98%.
 
-Cost: one extra provider call per cache hit, on small models only. That's a few cents per run, and it turns "0.95 sounds safe" into a measured result.
-
-### Statistical Rigor
-
-- Run each configuration **3 times**.
-- Use `temperature=0` for classification and extraction (deterministic).
-- Use `temperature=0.3` for summarization and reasoning (some variation, but low).
-- Report **mean ± standard deviation** for all metrics.
-- Also measure: classifier accuracy (did the gateway correctly identify the task type?).
-
-### Results Table (Template)
-
-| Metric | Baseline (mean ± std) | Gateway (mean ± std) | Delta |
-|--------|-----------------------|----------------------|-------|
-| Total cost | $X.XX ± $0.XX | $Y.YY ± $0.YY | −ZZ% |
-| Latency p50 | X ms | Y ms | +Z ms |
-| Latency p95 | X ms | Y ms | +Z ms |
-| Classification accuracy | X% | Y% | −Z pp |
-| Extraction F1 | 0.XX | 0.YY | −0.ZZ |
-| Summarization ROUGE-L | 0.XX | 0.YY | −0.ZZ |
-| Reasoning concept recall | X% | Y% | −Z pp |
-| Cache hit rate | 0% | ZZ% | — |
-| Classifier accuracy | — | ZZ% | — |
-| Semantic cache accuracy | — | ZZ% | — |
-
-**The interview story**: "Smart routing reduced cost by X% with only Y% quality degradation. Caching added another Z% savings. Here's the data."
+Small model only; well under $1.
 
 ---
 
 ## 11. Failure Modes
 
-| # | What Fails | Impact | Mitigation | Recovery |
-|---|-----------|--------|------------|----------|
-| 1 | Redis down | No exact cache, no real-time rate limiting | Fail open for rate limits; skip exact cache; semantic cache (pgvector) still works; budget checks fall back to Postgres | Auto-recovers when Redis returns |
-| 2 | Postgres down | No auth, no logging, no budget enforcement | Return 503 for all requests — no auth means no requests | Auto-recovers when Postgres returns; pending logs are marked unknown |
-| 3 | OpenAI API down | Requests to OpenAI models fail | Circuit breaker opens → fallback to Anthropic equivalents | Half-open probe after 30s; auto-recovery |
-| 4 | Anthropic API down | Requests to Anthropic models fail | Circuit breaker opens → fallback to OpenAI equivalents | Same as above |
-| 5 | Both providers down | No hosted model available | Fallback to Ollama if local model exists; otherwise 503 | Circuits probe every 30s |
-| 6 | Ollama down | No local model, no embeddings, no embedding classifier | Classifier falls back to keyword rules; skip semantic cache; route to hosted providers only | Auto-recovers; semantic cache and embedding classifier resume automatically |
-| 7 | Gateway crash mid-request | Client gets timeout; request logged as pending | Write-ahead pattern: pending record exists in Postgres | On restart: pending records > 5 min old marked as unknown |
-| 8 | Gateway OOM | All in-flight requests lost | Docker `restart: unless-stopped` brings it back; pending records cleaned on startup | Automatic restart |
-| 9 | Disk full (Postgres) | Inserts fail → logging and auth fail → 503 | Alert at 80% disk; partition retention drops old data | Free disk or add storage |
-| 10 | Semantic cache returns wrong answer | Client gets incorrect response | High threshold (0.95), model tier + system prompt filtering, TTL expiry, monitoring | Raise threshold or disable; manual flush |
-| 11 | Provider rate limits us | 429 from provider | Respect Retry-After; retry with backoff; ultimately circuit-break and failover | Wait for provider rate limit window to reset |
-| 12 | Clock skew on budget reset | Daily budget counter doesn't reset at midnight | Use UTC consistently; budget keys include date string, not relative time | Self-corrects next period |
+| # | Failure | Impact | Mitigation |
+|---|---------|--------|-----------|
+| 1 | Redis down | No rate limiting, no exact cache | Rate limits fail open; budgets unaffected (Postgres) |
+| 2 | Postgres down | No auth, no budgets | 503 for all requests; no paid calls without a budget source |
+| 3 | A provider down | Its models fail | Circuit opens, routing drops its models, fallback to the other provider |
+| 4 | Both hosted providers down | No hosted models | Ollama models if the policy allows; otherwise 502 |
+| 5 | Ollama down | No semantic cache, no local models | Skip semantic cache; hosted providers unaffected |
+| 6 | Gateway crash mid-request | Provider may have charged; client sees an error | Pending row is the hold; after 10 min it's counted as spent (`unknown`) |
+| 7 | Reservation smaller than the real cost | Budget guarantee broken for that request | Byte-based upper bound, explicit `max_tokens`, round-up make it unlikely; if it happens, the real cost is still recorded and a critical alert fires |
+| 8 | Provider evicts a prompt cache early | Cache-aware routing over-estimated savings | Actual cache-read tokens are recorded; the benchmark measures realized savings |
+| 9 | Semantic cache returns a wrong answer | Incorrect response | Single-turn only, team/model/system-prompt scoping, validated threshold, TTL, flush |
+| 10 | Run ID reused by mistake | Two tasks share one budget and cache state | Never an overspend: the later task is just refused earlier. Run IDs are namespaced per team; clients should use UUIDs. A run's budget never resets while its row exists (7 days after last use), so a client can't get a fresh budget by waiting. |
+| 11 | Clock skew at day/month boundary | Request lands in the next period's row | Periods computed in UTC by the gateway, one clock |
 
 ---
 
 ## 12. Scaling
 
-### Current Scale (1×)
-
-1,000 requests/day, 0.2 req/s peak. Everything runs on one machine. No bottlenecks anywhere.
-
-### At 10× (10,000 requests/day, ~2 req/s peak)
-
-Still fits comfortably on one machine. Changes:
-
-| Component | Status | Action Needed |
-|-----------|--------|---------------|
-| Go gateway | Fine (can handle thousands of req/s) | None |
-| Postgres writes | ~10K inserts/day, fine | Enable monthly partitioning on `request_log` |
-| Redis | ~10K ops/day, trivial | None |
-| pgvector | ~3K cached embeddings/month | None (IVFFlat handles this) |
-| Ollama embeddings | ~7K embedding calls/day | Monitor latency; batch if needed |
-
-### At 100× (100,000 requests/day, ~20 req/s peak)
-
-Single machine still works for compute, but storage and write patterns need attention:
-
-| Component | What Breaks | Fix |
-|-----------|------------|-----|
-| **Postgres writes** | 100K inserts/day into `request_log` can slow under load | Batch inserts: buffer in memory, flush every 500ms or 100 rows. Or write to a Redis Stream first, consume into Postgres async. |
-| **Semantic cache search** | ~100K cached entries, pgvector IVFFlat scan slows | Switch to HNSW index; increase `lists` parameter; or add a pre-filter on `model_tier` + `system_hash` before vector search. |
-| **Ollama embeddings** | ~70K embedding calls/day on CPU | Run Ollama on GPU, or switch to a lightweight model (all-MiniLM-L6-v2). Or batch embedding calls. |
-| Rate limiting / budget | Redis handles this easily | None |
-| Gateway goroutines | Go handles 20 req/s trivially | None |
-
-### At 1000× (1M requests/day, ~200 req/s peak)
-
-Single machine is no longer enough. Architectural changes:
-
-| Change | Why | How |
-|--------|-----|-----|
-| **Multiple gateway instances** | One process can't handle 200 req/s with provider latency tying up goroutines | Run 3-5 instances behind nginx or HAProxy |
-| **Circuit breaker → Redis** | In-memory state not shared across instances | Move circuit state to Redis; use Lua script for atomic state transitions |
-| **Async logging** | Synchronous Postgres inserts add latency | Write logs to Redis Streams or Kafka; consumer writes to Postgres in batches |
-| **Read replicas** | Dashboard queries compete with write load | Postgres primary for writes, replica for Grafana/admin queries |
-| **Dedicated vector DB** | pgvector at 1M+ entries needs tuning | Migrate semantic cache to Qdrant or Weaviate (still self-hosted) |
-| **Connection pooling** | Multiple gateway instances × Postgres connections | PgBouncer in front of Postgres |
+| Load | What changes |
+|------|-------------|
+| **1×** (~0.6 req/s peak) | Nothing; one gateway, one Postgres. |
+| **10×** | Still one machine. Partition `request_log` by month. |
+| **100×** (~60 req/s) | The **global budget row** is locked by every request. At a few milliseconds per lock that's still workable, but it's the first hot spot. Batch log writes; HNSW index already in place for the semantic cache. |
+| **1000×** | **Budget leases**: each gateway instance takes a slice of the global and team budgets in advance (say $1 at a time) and reserves against its local slice, going back to Postgres only to renew. Overspend stays impossible (slices are reserved in Postgres) at the cost of some budget sitting unused in other instances' slices. **Several gateway instances** behind a load balancer: run cache state moves to Redis (or requests are routed to instances by run ID, so a run stays on one instance), and circuit breaker state moves to Redis. Read replicas for dashboards. |
 
 ---
 
 ## 13. Testing Strategy
 
-### Unit Tests (Go)
+### Unit tests
 
-| What | Tests |
+| Area | Tests |
 |------|-------|
-| Embedding classifier | Correct task type for clear-cut prompts; reasoning default for ambiguous prompts; confidence threshold triggers keyword fallback |
-| Keyword classifier (fallback) | Each keyword pattern matches the correct type; overlapping patterns resolve to highest-priority; unknown input defaults to reasoning |
-| Hybrid orchestration | Embedding classifier used when Ollama up; keyword fallback when Ollama down; low-confidence embedding triggers keyword fallback |
-| Cost calculator | Known token counts × known prices = expected cost; zero tokens = zero cost |
-| Cache key generator | Same input = same hash; different temperature = different hash; message order matters |
-| Token bucket (mocked Redis) | Allow when tokens available; reject when empty; refill over time |
-| Circuit breaker | Starts closed; opens after 5 failures; transitions to half-open after timeout; closes on success; re-opens on probe failure |
-| Decomposition rule matcher | Pattern matches expected prompts; template variables resolve correctly; step chaining works |
+| Reservation bound | Bound ≥ actual for varied text (ASCII, CJK, emoji, code) against real tokenizer counts in fixtures |
+| Effective-cost routing | Warm vs cold choice matches the formula; break-even cases; tier floor respected; ties go up; alternatives recorded |
+| Context fit | Overflow moves up a tier; nothing fits → 400 |
+| Keyword classifier | Each rule; default to reasoning |
+| Exact-cache key | Same request → same key; team, policy version, model or params change the key |
+| Semantic eligibility | Multi-turn and high temperature are never eligible |
+| Usage normalization | OpenAI cached tokens, Anthropic read/write tokens → four counts |
+| Token bucket, circuit breaker | State transitions |
 
-### Integration Tests (with Mock Provider)
+### Integration tests (`make test-integration`, real Postgres and Redis from Compose)
 
-| Scenario | What it verifies |
-|----------|-----------------|
-| Happy path | Request → classify → route → mock provider → response → log → cache → return |
-| Exact cache hit | Send identical request twice; second returns cached response in < 5ms |
-| Semantic cache hit | Send paraphrased request; verify semantic match and cached response |
-| Rate limit exceeded | Send requests over limit; verify 429 response with Retry-After |
-| Budget exceeded | Set low budget; send requests until 429 with X-Budget-Exceeded |
-| Failover | Configure mock-OpenAI to fail; verify mock-Anthropic fallback is called |
-| Circuit breaker trip | Fail mock provider 5 times; verify circuit opens; verify no further calls |
-| Circuit breaker recovery | After open → half-open, succeed → verify closed |
-| Decomposition | Send multi-step prompt matching a rule; verify two provider calls, correct chaining |
-| Cost accounting | Verify request_log row matches expected tokens and cost |
+| Scenario | Verifies |
+|----------|----------|
+| **50 parallel reservations against one run** | Settled spend ≤ cap, every time; check-then-add mode can overshoot |
+| Crash simulation | Pending row older than 10 min becomes `unknown` and counts as spent |
+| Fallback with budget | Re-reservation at the fallback price; 429 if it doesn't fit |
+| End-to-end through the mock | Classify → route → reserve → call → settle → log |
+| Exact and semantic cache hits | No reservation, cost 0, correct headers |
+| Redis stopped | Requests continue; rate limits skipped |
 
-### Failover Drills
+### Drills and load
 
-Docker Compose profiles for chaos testing:
-
-```yaml
-# docker compose --profile chaos-openai up
-# Starts mock-openai with 100% error rate
-```
-
-| Drill | Steps | Expected |
-|-------|-------|----------|
-| Provider outage | Kill mock-OpenAI container | Circuit opens within 60s; all traffic falls to Anthropic; errors logged |
-| Redis outage | Stop Redis | Rate limits bypassed (logged); exact cache skipped; gateway stays up |
-| Postgres outage | Stop Postgres | All requests return 503; gateway logs errors |
-| Slow provider | Mock returns 200 after 10s delay | Requests succeed but slowly; latency alerts fire |
-| Recovery | Restart killed container | Circuit enters half-open; probes succeed; traffic resumes; logged |
-
-### Load Tests
-
-Python script using `asyncio` + `aiohttp`:
-- 50 concurrent virtual users
-- 60-second run
-- Measures: throughput (req/s), latency (p50/p95/p99), error rate
-- Run with caching on vs. off to quantify cache benefit under load
+- Failover drills through the mock's runtime settings (§7).
+- Load test: 50 concurrent clients for 60 s against the mock; report throughput, overhead percentiles, errors.
 
 ---
 
 ## 14. Decision Records
 
-These are the key design decisions worth writing up as Architecture Decision Records (ADRs). Each is a trade-off with alternatives; the reasoning is what interviewers ask about.
-
-| ADR | Decision | One-Line Summary |
-|-----|----------|-----------------|
-| ADR-001 | Token bucket for rate limiting | Simpler than sliding window, allows bursts, approximate accuracy is acceptable for our scale. |
-| ADR-002 | Fail open for rate limits, fail closed for budgets | Rate limits protect QoS (soft); budgets protect money (hard). Different failure modes for different stakes. |
-| ADR-003 | In-memory circuit breakers | Simpler than distributed state in Redis; self-heals on restart; acceptable for single-node. Document multi-node migration path. |
-| ADR-004 | pgvector for semantic cache | Reuses existing Postgres; no extra component in Docker Compose; sufficient for our scale. Dedicated vector DB is the documented upgrade. |
-| ADR-005 | Local embedding model (Ollama) | Zero marginal cost; acceptable latency for our throughput; keeps all spend on completions, not embeddings. |
-| ADR-006 | Hybrid embedding + keyword classifier | Embedding classifier captures semantic intent (not just keywords); reuses the embedding already computed for semantic cache, so marginal cost is zero. Keyword rules serve as fallback when Ollama is down or confidence is low. LLM-based classifier remains a documented v2 upgrade for edge cases. |
-| ADR-007 | Template-based task decomposition | Predictable, testable, explainable. Dynamic decomposition is complex and hard to evaluate. Data model supports upgrade to dynamic. |
-| ADR-008 | Write-ahead pattern for cost accounting | Insert pending row before provider call, update after. Trades one extra Postgres write for crash-safe cost records. |
-| ADR-009 | Reserve-then-settle budgets | Hold the worst-case cost atomically before the provider call, settle the real cost after. Prevents concurrent requests from overspending a hard cap, at the price of occasionally refusing a request that would have fit. |
+| ADR | Decision | One-line summary |
+|-----|----------|------------------|
+| ADR-001 | Token bucket for rate limiting | Allows bursts, O(1) state, one Lua script; approximate is fine for fairness. |
+| ADR-002 | Fail open for rate limits, fail closed for budgets | Rate limits protect fairness; budgets protect money. Redis down → keep serving; Postgres down → stop paid calls. |
+| ADR-003 | In-memory circuit breakers | Self-heal on restart; move to Redis only with multiple instances. |
+| ADR-004 | pgvector for the semantic cache | Reuses Postgres; no extra service at this scale. |
+| ADR-005 | Local embeddings via Ollama | No API spend for the semantic cache. |
+| ADR-006 | Keyword task classification | Classification isn't where this project differs; keep it simple and explainable. An embedding classifier can come later. |
+| ADR-007 | No task decomposition in the gateway | It compounds errors across steps and belongs in agent frameworks. Dropped after review. |
+| ADR-008 | Write-ahead request rows as budget holds | The pending row is both the audit record and the hold; crashed holds count as spent. |
+| ADR-009 | Reserve-then-settle budgets in Postgres as the single source of truth | An atomic conditional update grants a reservation only if it fits, and reservations are upper bounds, so spend can't exceed a cap. One store for money means no fallback path can reintroduce the race. Settlement always records the true cost. Replaces the earlier Redis-counter design. |
+| ADR-010 | Provider-neutral internal request type | Written: `docs/adr/0010-provider-neutral-request-type.md`. |
+| ADR-011 | Effective-cost routing with run cache state | Choose by estimated cost including warm prefix tokens; log alternatives. Explicit formula instead of a stickiness heuristic. |
+| ADR-012 | Runs as the unit of budgeting and reporting | Agents spend per task, not per call; `X-Gateway-Run-ID` groups budgets, cache state and reporting. |
 
 ---
 
 ## 15. Milestone Plan
 
-### Milestone 0: Walking Skeleton (1–2 evenings)
+### Milestone 0: Walking skeleton (done)
 
-**Goal**: repo boots, services start, health endpoint responds.
+Repo layout, Docker Compose (Postgres + pgvector, Redis, Ollama, Prometheus, Grafana), Makefile, CI, `/health` and `/metrics`.
 
-- Initialize Go module, project layout (`cmd/gateway/`, `internal/`)
-- `net/http` ServeMux routing and `log/slog` JSON logging from day one
-- `docs/adr/` with a short ADR template (each ADR is written in the milestone where its trade-off is implemented)
-- Docker Compose: Go app, Postgres (+ pgvector), Redis, Ollama, Prometheus, Grafana
-- Makefile: `make build`, `make up`, `make down`, `make test`, `make lint`
-- Health endpoint: `GET /health` returns 200 + component status
-- CLAUDE.md with project conventions
-- CI: GitHub Actions runs `make lint` and `make test`
+### Milestone 1: Provider adapters + proxy (done)
 
-**Done when**: `docker compose up` starts everything; `curl localhost:8080/health` returns 200.
+`/v1/chat/completions` with OpenAI, Anthropic, Ollama and mock adapters behind a provider-neutral request type (ADR-010):
+- The provider is chosen from the model name until the registry exists.
+- The mock is configured by env (`MOCK_LATENCY`, `MOCK_ERROR_RATE`).
+- Each request gets a deadline from `PROVIDER_TIMEOUT`.
+- Unsupported parameters are rejected with 400.
+- Adapters are tested against fake HTTP servers.
 
-### Milestone 1: Provider Adapters + Proxy (2–3 evenings)
+### Milestone 2: Teams, keys, runs, model registry, cache-accurate cost
 
-**Goal**: requests pass through the gateway to a real (or mock) provider and back.
+- Goose migrations for `teams`, `api_keys`, `model_registry`, `runs`, `request_log`; admin key; admin endpoints for teams and keys.
+- Seed `model_registry` from **current** provider pricing (three distinct tiers per provider; mock models priced like the tiers).
+- Adapters report the four token counts (§8); the response includes `prompt_tokens_details.cached_tokens`.
+- `X-Gateway-Run-ID` / `X-Gateway-Agent` recorded; cost per request, run and team; `X-Gateway-Cost-USD`.
 
-- Define the `Provider` interface: `Complete(ctx, request) → response, error`
-- Implement: OpenAI adapter, Anthropic adapter, Ollama adapter, Mock adapter
-- Mock adapter: configurable latency, error rate, response content via env vars or config
-- `POST /v1/chat/completions` proxies to the configured default provider
-- Request/response translation between OpenAI format and each provider's native format
-- Anthropic uses a different request format (Messages API) — the adapter handles translation
+**Done when**: requests need a valid key, and every request is logged with run ID, four token counts and correct cost.
 
-**Done when**: `curl -X POST localhost:8080/v1/chat/completions -d '{"model":"mock","messages":[...]}' ` returns a mock response.
+### Milestone 3: Budgets that can't be overspent
 
-### Milestone 2: Auth + Request Logging + Cost Accounting (2–3 evenings)
+- `budget_counters`; reserve and settle transactions; upper-bound estimate; explicit `max_tokens` always sent; underestimate metric and alert.
+- Pending-hold cleanup job (converts stale holds to spent).
+- Run budgets via `X-Gateway-Run-Budget-USD`; 429 with `scope`; 80% warning.
+- `BUDGET_MODE=check_then_add` for comparison.
+- Token-bucket rate limits in Redis (fail open).
+- Integration test: 50 parallel calls against a nearly exhausted run budget.
 
-**Goal**: every request is authenticated, logged, and costed.
+**Done when**: the concurrency test shows zero overspend in reserve mode across 100 repetitions. Write ADR-008, ADR-009, ADR-012.
 
-- Postgres migrations for `teams`, `api_keys`, `model_registry`, `request_log`
-- Seed data: 2–3 test teams, API keys, model pricing
-- Auth middleware: extract `Authorization: Bearer sk-...` → hash → lookup team
-- Request logging: write-ahead insert (pending), update after response
-- Cost computation from `model_registry` prices
-- Admin endpoints: `POST /admin/teams`, `POST /admin/teams/:slug/keys`
-- Gateway response headers: `X-Gateway-Request-ID`, `X-Gateway-Cost-USD`
+### Milestone 4: Routing with prompt-cache economics
 
-**Done when**: requests are rejected without a valid API key; every request appears in `request_log` with correct cost.
+- Keyword classifier, `routing_policies` (min/max tier), context-fit filter.
+- Run cache state (warm prefix per model) and the effective-cost formula; `routing_reason` and `routing_alternatives` logged.
+- Anthropic `cache_control` markers for requests in runs.
+- Pull an Ollama model for local end-to-end runs.
 
-### Milestone 3: Exact Cache + Rate Limiting + Budgets (2–3 evenings)
+**Done when**: unit tests show the break-even behavior from §4, and a scripted mock run shows `cache_affinity` decisions with alternatives logged. Write ADR-006, ADR-011.
 
-**Goal**: duplicate requests are cached; abusive usage is throttled; spending is capped.
+### Milestone 5: Failover
 
-- Exact cache: SHA-256 key, Redis GET/SET with TTL
-- Cache-hit response headers and logging
-- Token bucket rate limiter: Lua script in Redis
-- Budget enforcement: reserve-then-settle Lua scripts on micro-dollar counters, hold cleanup job, Postgres fallback
-- Concurrency test: fire 50 parallel requests at a nearly-exhausted budget and assert total spend never exceeds the cap
-- 429 responses with `Retry-After` and `X-Budget-Exceeded`
-- Soft warning headers at 80%
-- Global spend cap
-- Skip cache/rate-limit when Redis is down (fail-open)
+- Retries with jitter, per-provider circuit breakers, fallback mapping with re-reservation.
+- Two mock instances; runtime mock control (`PUT /admin/providers/mock`); drills.
 
-**Done when**: second identical request returns from cache in < 5ms; requests over rate limit get 429; requests over budget get 429.
+**Done when**: setting `mock-a` to 100% errors moves traffic to `mock-b` within 60 seconds, with budgets still correct. Write ADR-003.
 
-### Milestone 4: Task Routing + Policies (3–4 evenings)
+### Milestone 6: Response caching
 
-**Goal**: the gateway routes requests to the cheapest adequate model using the hybrid classifier.
+- Exact cache with the fixed key (§5).
+- Semantic cache for single-turn requests (768-dimension pgvector, HNSW).
+- Threshold validation harness (benchmark C).
 
-- Embedding classifier: curate 15-20 reference prompts per task type, compute centroids, store in Postgres
-- Keyword fallback classifier: pattern matching as degraded-mode fallback
-- Hybrid classifier orchestration: embedding primary → keyword fallback → "reasoning" default
-- Routing policy engine: (team, task_type) → model tier → cheapest model
-- Postgres tables: `routing_policies`, `classifier_examples`, `classifier_centroids`
-- Admin API: `PUT /admin/teams/:slug/policy`, centroid recompute endpoint
-- Decomposition rules table and executor (simple template-based)
-- Response headers: `X-Gateway-Task-Type`, `X-Gateway-Model-Used`
-- Shared embedding: refactor embedding computation so the same vector feeds both classification and semantic cache (milestone 6)
+**Done when**: paraphrases hit, near-misses miss, multi-turn requests are never semantically cached. Write ADR-004, ADR-005.
 
-**Done when**: "Classify this review as positive or negative" routes to gpt-4o-mini via embedding match; "Break down the tradeoffs between X and Y" routes to gpt-4o; keyword fallback works when Ollama is stopped.
+### Milestone 7: Observability
 
-### Milestone 5: Failover + Circuit Breakers (2–3 evenings)
+Metrics from §9, Grafana dashboards, alert rules.
 
-**Goal**: provider failures are handled automatically; the gateway stays up.
+**Done when**: a mock workflow run is visible end to end on the dashboard.
 
-- Retry logic: exponential backoff with jitter
-- Circuit breaker: per-provider, in-memory state machine
-- Fallback mapping: `model_registry.fallback_model_id`
-- Total attempt budget per request (4 attempts)
-- Prometheus metrics: failover counts, circuit breaker state
-- Failover drill: Docker Compose chaos profiles
+### Milestone 8: Benchmarks and write-up
 
-**Done when**: killing the mock-OpenAI container causes traffic to reroute to mock-Anthropic within 60 seconds; circuit breaker is visible in metrics.
+- Benchmark A (mock, free), benchmark C (small model).
+- Benchmark B: dry runs on mock and Ollama, then 2 paid repeats within the $25 project budget.
+- README results section, including what didn't work.
 
-### Milestone 6: Semantic Caching (2–3 evenings)
+**Done when**: results tables are filled in and reproducible with one command each.
 
-**Goal**: semantically similar questions return cached responses, reusing the embedding already computed by the classifier.
+### Later (optional)
 
-- pgvector extension, `semantic_cache` table, IVFFlat index
-- Similarity search with threshold (0.95 default), filtered by model tier and system prompt hash
-- Shared embedding pipeline: the embedding from the classifier step is passed through to the semantic cache lookup and cache write — no recomputation
-- Safety filters: temperature gate, system prompt hash, model tier match
-- Admin API: cache flush, threshold config per team
-- Monitoring: semantic cache hit rate metric
-
-**Note**: Ollama embedding integration was set up in milestone 4 (for the classifier). This milestone adds the semantic cache storage and retrieval layer on top of the existing embedding infrastructure.
-
-**Done when**: "What is the capital of France?" and "What's France's capital?" return the same cached response; "What is the capital of Germany?" does not match.
-
-### Milestone 7: Observability + Dashboard (2–3 evenings)
-
-**Goal**: Prometheus scrapes metrics; Grafana shows the 10 dashboard panels.
-
-- Prometheus metrics registration in Go (counters, histograms, gauges)
-- Prometheus config: scrape gateway `/metrics` endpoint
-- Grafana provisioning: datasource (Prometheus) + dashboard JSON
-- All 10 panels from §9
-- Alert rules for the 6 alert conditions
-
-**Done when**: Grafana dashboard shows live data as requests flow through the gateway.
-
-### Milestone 8: Benchmark Harness (3–4 evenings)
-
-**Goal**: run the benchmark, produce the results table, write the story.
-
-- Python benchmark script: load workload, run baseline, run gateway, collect metrics
-- Workload JSON: 200 requests across 4 task types with expected outputs
-- Quality scorers: exact match, F1, ROUGE-L, concept recall
-- Results aggregation: mean ± std over 3 runs
-- Results table output (Markdown or CSV)
-- README with benchmark methodology and results
-
-**Done when**: `python benchmark/run.py` produces a results table showing cost savings and quality deltas.
-
----
-
-## Summary: Component → Technology Map
-
-```
-┌─────────────────────────────────────────────────────┐
-│                  Docker Compose                      │
-│                                                     │
-│  ┌──────────┐  ┌──────────┐  ┌──────────────────┐  │
-│  │ Gateway   │  │  Redis   │  │  Postgres        │  │
-│  │ (Go)      │  │          │  │  + pgvector      │  │
-│  │ :8080     │  │  :6379   │  │  :5432           │  │
-│  └──────────┘  └──────────┘  └──────────────────┘  │
-│                                                     │
-│  ┌──────────┐  ┌──────────┐  ┌──────────────────┐  │
-│  │ Ollama    │  │Prometheus│  │  Grafana         │  │
-│  │ (LLM +   │  │          │  │                  │  │
-│  │ Embeddings│  │  :9090   │  │  :3000           │  │
-│  │ :11434)   │  └──────────┘  └──────────────────┘  │
-│  └──────────┘                                       │
-└─────────────────────────────────────────────────────┘
-```
+Streaming, embedding-based classifier, tool calls, a third hosted provider.
